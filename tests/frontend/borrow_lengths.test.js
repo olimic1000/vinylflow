@@ -32,10 +32,16 @@ function mk(release = mkRelease(), sides = ['A'], { realRedetect = false } = {})
     if (!realRedetect) app.afterTargetsChanged = () => { app.afterCalls++; return Promise.resolve(true); };
     return app;
 }
-const donor = (over = {}) => ({
-    release_id: 99, label: 'Reissue', year: 2005, country: 'US', format: 'Vinyl, LP',
-    matched: 4, missing: 5, lengths: { '0': '3:00', '1': '9:99', '2': '5:00', '4': '2:30' }, ...over
-});
+// Positions of mkRelease's tracks by server index: donor lengths are placed by position, never by index
+const POSITIONS = ['A1', 'A2', 'A3', 'B1', 'B2'];
+const donor = (over = {}) => {
+    const made = {
+        release_id: 99, label: 'Reissue', year: 2005, country: 'US', format: 'Vinyl, LP',
+        matched: 4, missing: 5, lengths: { '0': '3:00', '1': '9:99', '2': '5:00', '4': '2:30' }, ...over
+    };
+    const keys = new Set([...Object.keys(made.lengths), ...(made.compared_indexes || []), ...(made.disagree_indexes || [])].map(String));
+    return { positions: Object.fromEntries([...keys].map(key => [key, POSITIONS[Number(key)]])), ...made };
+};
 // What the Release card's list holds after a finished lookup
 const withList = (app, list = [donor()]) => {
     app.donors = { releaseId: app.selectedRelease.id, status: 'done', checked: 2, budget: 12, list, error: '' };
@@ -286,9 +292,11 @@ const lastToast = app => app.toasts[app.toasts.length - 1];
         id: 7, artist: 'A', title: 'T',
         tracks: ['A1', 'A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'B4'].map(position => T(position, '')),
     });
+    const LP_POSITIONS = ['A1', 'A2', 'A3', 'A4', 'B1', 'B2', 'B3', 'B4'];
     const lpDonor = () => donor({
         matched: 8, missing: 8,
         lengths: Object.fromEntries([0, 1, 2, 3, 4, 5, 6, 7].map(index => [String(index), '4:00'])),
+        positions: Object.fromEntries(LP_POSITIONS.map((position, index) => [String(index), position])),
     });
     // Picked through the real selectRelease: no lengths -> full album ('default'), the recording is one side long
     const pickLp = () => {
@@ -452,7 +460,8 @@ const lastToast = app => app.toasts[app.toasts.length - 1];
     const sideRelease = () => ({ id: 7, tracks: [T('A1', '3:00'), T('A2', ''), T('B1', '9:00'), T('B2', '')] });
     const scoped = disagreeing => donor({
         lengths: { '1': '4:00', '3': '2:00' }, compared: 2, disagree: disagreeing.length,
-        compared_indexes: [0, 2], disagree_indexes: disagreeing
+        compared_indexes: [0, 2], disagree_indexes: disagreeing,
+        positions: { '0': 'A1', '1': 'A2', '2': 'B1', '3': 'B2' }
     });
     app = withList(mk(sideRelease(), ['A']), [scoped([2])]);   // the disagreement is on side B
     assert.strictEqual(app.donorDisagreeText(app.visibleDonors[0]), '', 'side A only: One agrees, no note');

@@ -292,6 +292,11 @@ class AnalyzeRequest(BaseModel):
 # Most tracks one rescan / guided detection may place; keep in step with MAX_GUIDED_TRACKS in app.js
 MAX_EXPECTED_TRACKS = 99
 
+# Most index tracks (works) a release can have split, and the longest position string; keep the
+# list bound well above any real release
+MAX_SPLIT_WORKS = 99
+MAX_SPLIT_WORK_POSITION = 16
+
 
 class RescanRequest(BaseModel):
     file_id: str
@@ -346,6 +351,10 @@ class ProcessRequest(BaseModel):
     rumble_filter: Optional[bool] = None   # 15 Hz high-pass
     declick: Optional[DeclickLevel] = None  # click & pop removal strength
     restoration_level: int = 0   # an old open page still sends this: 1 = rumble + light (used only when neither field above is sent)
+    # Positions of the index (umbrella) tracks the user split into parts; the server never infers it
+    split_works: List[Annotated[str, Field(min_length=1, max_length=MAX_SPLIT_WORK_POSITION)]] = Field(
+        default_factory=list, max_length=MAX_SPLIT_WORKS)
+    prefix_part_titles: bool = True  # title split (index) track parts "Work: Movement"; False = bare part title
     album_description: Optional[bool] = None  # Wikipedia lead paragraph in the Comment tag; the request can only turn the saved setting off
 
 
@@ -1526,11 +1535,17 @@ def _serialize_release(release) -> dict:
         "format": release.format,
         "cover_url": release.cover_url,
         "uri": release.uri,
-        "tracks": [
-            {"position": t.position, "title": t.title, "duration": t.duration_str}
-            for t in release.tracks
-        ],
+        "tracks": [_serialize_track(t) for t in release.tracks],
     }
+
+
+def _serialize_track(t) -> dict:
+    out = {"position": t.position, "title": t.title, "duration": t.duration_str}
+    if getattr(t, "splittable", False):  # umbrella (index) track whose parts can be split out
+        out["parts"] = [
+            {"position": p["position"], "title": p["title"], "duration": p["duration"]} for p in t.parts
+        ]
+    return out
 
 
 @app.post("/api/search")
@@ -1662,6 +1677,23 @@ def _wants_album_description(request: ProcessRequest) -> bool:
     return bool(config.album_description) and request.album_description is not False
 
 
+def _output_spec(request: ProcessRequest) -> OutputSpec:
+    """What the Pipeline should produce for ``request``, with the saved settings applied."""
+    rumble, declick = _resolve_cleanup(request)
+    return OutputSpec(
+        output_format=request.output_format,
+        output_dir=Path(config.default_output_dir),
+        flac_compression=config.default_flac_compression,
+        rumble_filter=rumble,
+        declick=declick,
+        bit_depth=config.bit_depth,
+        track_numbering=config.track_numbering,
+        album_description=_wants_album_description(request),
+        prefix_part_titles=request.prefix_part_titles,
+        split_works=tuple(request.split_works),
+    )
+
+
 async def process_file_background(request: ProcessRequest):
     """Run the Pipeline for ``request`` and bridge progress events to the
     WebSocket broadcaster.
@@ -1681,17 +1713,7 @@ async def process_file_background(request: ProcessRequest):
     if session is None:
         return
 
-    rumble, declick = _resolve_cleanup(request)
-    spec = OutputSpec(
-        output_format=request.output_format,
-        output_dir=Path(config.default_output_dir),
-        flac_compression=config.default_flac_compression,
-        rumble_filter=rumble,
-        declick=declick,
-        bit_depth=config.bit_depth,
-        track_numbering=config.track_numbering,
-        album_description=_wants_album_description(request),
-    )
+    spec = _output_spec(request)
 
     loop = asyncio.get_running_loop()
 

@@ -974,6 +974,35 @@
                     </div>
                 </div>
 
+                <!-- Index tracks (suites / classical works): keep as one track or split into parts -->
+                <div x-show="indexTracks.length > 0" x-cloak class="mt-4 space-y-2" data-testid="index-tracks">
+                    <template x-for="entry in indexTracks" :key="entry.umbrella.position + entry.umbrella.title">
+                        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-page rounded-lg">
+                            <div class="text-sm min-w-0">
+                                <span aria-hidden="true">🎼</span>
+                                <span class="ml-1 text-xs text-secondary" x-text="entry.range"></span>
+                                <span class="ml-2 font-medium text-primary" x-text="entry.title"></span>
+                                <span class="ml-2 text-xs text-secondary" x-text="`${entry.umbrella.parts.length} parts`"></span>
+                            </div>
+                            <button type="button" @click="setIndexUnfolded(entry, !entry.unfolded)" :disabled="analyzing || currentFileExporting"
+                                    :aria-label="entry.unfolded ? `Keep ${entry.title} as one track` : `Split ${entry.title} into parts`"
+                                    class="px-3 py-1.5 rounded-lg border-2 text-sm hover:bg-card focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-[#1E1E1E]"
+                                    style="border-color: #8A5F00; color: #3D3D3D;"
+                                    :class="{'opacity-60 cursor-not-allowed': analyzing || currentFileExporting}"
+                                    x-text="entry.unfolded ? 'Keep as one track' : 'Split into parts'"></button>
+                        </div>
+                    </template>
+                    <div x-show="indexTracks.some(entry => entry.unfolded)" x-cloak class="px-4 py-2 bg-page rounded-lg">
+                        <label for="prefix-part-titles" class="flex items-center gap-2 text-sm text-secondary"
+                               :class="currentFileExporting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'">
+                            <input id="prefix-part-titles" type="checkbox" x-model="prefixPartTitles" @change="rememberSplits()" :disabled="currentFileExporting"
+                                   class="w-4 h-4 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-[#1E1E1E]" style="accent-color: #8A5F00;">
+                            Prefix part titles with the work title
+                        </label>
+                        <p class="mt-1 ml-6 text-xs text-secondary" x-show="partPrefixExample" x-text="`e.g. ${partPrefixExample}`"></p>
+                    </div>
+                </div>
+
                 <!-- Borrow track lengths from other pressings of the same master -->
                 <div id="borrow-lengths" x-show="showBorrowLengths" x-cloak class="mt-4 p-4 bg-page rounded-lg">
                     <div class="flex flex-wrap items-center justify-between gap-2">
