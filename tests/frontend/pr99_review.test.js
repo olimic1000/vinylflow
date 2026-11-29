@@ -34,7 +34,7 @@ for (const click of ['togglePlay()', 'zoomIn()', 'zoomOut()']) {
 }
 // No waveform but the fallback: no empty box, no 0:00 readout, no "drag the regions" tip, no placeholder
 // (the #waveform sits in the loading-overlay wrapper, which carries the x-show so both hide together)
-assert.ok(/<div class="relative mb-6" x-show="!fallbackAudioUrl">\s*<div id="waveform"/.test(html), 'empty waveform box hidden');
+assert.ok(/<div id="waveform-area" class="relative mb-6" x-show="!fallbackAudioUrl">\s*<div id="waveform"/.test(html), 'empty waveform box hidden');
 assert.ok(/x-show="waveform && !fallbackAudioUrl"[^>]*>[^<]*<\/span>|<span x-show="waveform"[^>]*formatClock/.test(html), 'readout');
 assert.ok(/x-show="!waveform && !waveformLoading && !fallbackAudioUrl"/.test(html), 'placeholder');
 assert.ok(/<p x-show="!fallbackAudioUrl" class="text-sm text-muted">💡 Tip/.test(html), 'tip hidden with the fallback');

@@ -1055,7 +1055,7 @@
             </div>
             <!-- The loading overlay sits over the (fixed-height) waveform area, so showing it never moves the layout (the
                  scrollbar below the waveform does add its own ~18 px when it appears on zooming in) -->
-            <div class="relative mb-6" x-show="!fallbackAudioUrl">
+            <div id="waveform-area" class="relative mb-6" x-show="!fallbackAudioUrl">
                 <div id="waveform" class="w-full"></div>
                 <!-- Always-visible scrollbar for a zoomed waveform (WaveSurfer's own one is hidden:
                      on macOS it only shows while scrolling). Drag the thumb or press the track to jump. -->
