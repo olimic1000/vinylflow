@@ -180,9 +180,9 @@ class Config:
             tuple: (success, message)
         """
         try:
-            import discogs_client
+            from metadata_handler import make_discogs_client  # local: metadata_handler imports config
 
-            client = discogs_client.Client(self.discogs_user_agent, user_token=self.discogs_token)
+            client = make_discogs_client(self.discogs_user_agent, self.discogs_token)
             identity = client.identity()
             return True, f"Connected as: {identity.username}"
         except Exception as e:

@@ -49,7 +49,7 @@ from track_boundaries import (
     music_span,
     smooth_envelope,
 )
-from metadata_handler import MetadataHandler, ReleaseNotFound
+from metadata_handler import MetadataHandler, ReleaseNotFound, make_discogs_client
 from backend.sessions import (
     OutputSpec,
     ProgressEvent,
@@ -1885,15 +1885,11 @@ async def setup_discogs_token(request: DiscogsSetupRequest):
     """
     try:
         # Validate token
-        import discogs_client
-
-        test_client = discogs_client.Client(
-            request.user_agent,
-            user_token=request.token
-        )
+        test_client = make_discogs_client(request.user_agent, request.token)
 
         try:
-            identity = test_client.identity()
+            # Off the event loop: a stalled Discogs can block for the whole request timeout
+            identity = await asyncio.to_thread(test_client.identity)
             username = identity.username
         except Exception as e:
             raise HTTPException(

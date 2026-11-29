@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict
 
 import pytest
+import requests
 from fastapi.testclient import TestClient
 
 from metadata_handler import MetadataHandler, ReleaseNotFound
@@ -702,3 +703,55 @@ def test_waiters_timing_out_together_start_one_lookup_not_one_each():
     for thread in threads:
         thread.join(5)
     assert lookups_running == 1, f"{lookups_running} lookups ran at once"
+
+
+def raising_client(client, failing_ids, error):
+    """Make `client.release` raise `error` (counting the call) for the given ids."""
+    real = client.release
+
+    def release(rid):
+        if rid in failing_ids:
+            client.release_calls.append(rid)
+            raise error
+        return real(rid)
+
+    client.release = release
+    return client
+
+
+@pytest.mark.parametrize("error", [
+    requests.exceptions.ReadTimeout("stalled"),
+    requests.exceptions.ConnectTimeout("no route"),
+    requests.exceptions.ConnectionError("refused"),
+])
+def test_connection_failure_on_a_candidate_ends_the_whole_lookup(error):
+    # A stalled Discogs would otherwise cost 30 s per candidate (12 of them) while waiters take over.
+    c = raising_client(
+        scenario([ver(2), ver(3), ver(4)], {n: raw_release(n, FULL) for n in (2, 3, 4)}), {2}, error
+    )
+    h = make(c)
+    with pytest.raises(type(error)):
+        h.find_length_donor_report(1)
+    assert c.release_calls == [1, 2]  # the release itself, then exactly one candidate
+    assert h._donor_cache == {} and h._donor_inflight == {}
+
+
+def test_other_candidate_errors_still_skip_and_continue():
+    c = raising_client(
+        scenario([ver(2), ver(3)], {2: raw_release(2, FULL), 3: raw_release(3, FULL)}), {2}, RuntimeError("bad payload")
+    )
+    h = make(c)
+    report = h.find_length_donor_report(1)
+    assert [d["release_id"] for d in report["donors"]] == [3]
+    assert h._donor_cache == {}  # a fetch failed: not cached
+
+
+def test_endpoint_answers_502_for_a_stalled_candidate(monkeypatch):
+    from backend import api
+
+    c = raising_client(scenario([ver(2)], {2: raw_release(2, FULL)}), {2}, requests.exceptions.ReadTimeout("stalled"))
+    h = make(c)
+    monkeypatch.setattr(api, "metadata_handler", h)
+    with TestClient(api.app) as client:
+        assert client.get("/api/release/1/length-donors").status_code == 502
+    assert h._donor_cache == {} and h._donor_inflight == {}
