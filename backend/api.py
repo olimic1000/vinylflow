@@ -8,6 +8,7 @@ Supports WAV and AIFF input, with FLAC, MP3, and AIFF output.
 
 import os
 import re
+import unicodedata
 import uuid
 import shutil
 from pathlib import Path
@@ -25,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 from backend.security import SameOriginMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ from track_boundaries import (
     music_span,
     smooth_envelope,
 )
-from metadata_handler import MetadataHandler, ReleaseNotFound
+from metadata_handler import MetadataHandler, PART_POSITION_PATTERN, ReleaseNotFound
 from backend.sessions import (
     OutputSpec,
     ProgressEvent,
@@ -341,6 +342,28 @@ DeclickLevel = Literal["off", "light", "medium", "strong"]
 BitDepthSetting = Literal["source", "24"]
 
 
+# A custom or renamed track's position: A1, B12, or a lettered one like B4a, B6.1, B1.a (the split-part pattern)
+CUSTOM_TRACK_POSITION = PART_POSITION_PATTERN.pattern
+MAX_CUSTOM_TRACKS = 99  # keep in step with MAX_CUSTOM_TRACKS in app.js
+MAX_CUSTOM_TITLE = 200
+
+
+class CustomTrack(BaseModel):
+    """A track the user added to the release, or a renamed Discogs track (same position)."""
+    position: str = Field(pattern=CUSTOM_TRACK_POSITION)
+    title: str = Field(max_length=MAX_CUSTOM_TITLE)
+
+    @field_validator("title")
+    @classmethod
+    def _title_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("title must not be blank")
+        if any(unicodedata.category(char) == "Cc" for char in value):
+            raise ValueError("title must not contain control characters")
+        return value
+
+
 class ProcessRequest(BaseModel):
     file_id: str
     release_id: int
@@ -354,8 +377,17 @@ class ProcessRequest(BaseModel):
     # Positions of the index (umbrella) tracks the user split into parts; the server never infers it
     split_works: List[Annotated[str, Field(min_length=1, max_length=MAX_SPLIT_WORK_POSITION)]] = Field(
         default_factory=list, max_length=MAX_SPLIT_WORKS)
+    # Tracks the user added or renamed; positions are unique (a second title for one position would be a guess)
+    custom_tracks: List[CustomTrack] = Field(default_factory=list, max_length=MAX_CUSTOM_TRACKS)
     prefix_part_titles: bool = True  # title split (index) track parts "Work: Movement"; False = bare part title
     album_description: Optional[bool] = None  # Wikipedia lead paragraph in the Comment tag; the request can only turn the saved setting off
+
+    @field_validator("custom_tracks")
+    @classmethod
+    def _custom_positions_unique(cls, value: List[CustomTrack]) -> List[CustomTrack]:
+        if len({entry.position for entry in value}) != len(value):
+            raise ValueError("custom track positions must be unique")
+        return value
 
 
 def _resolve_cleanup(request: ProcessRequest) -> tuple:
@@ -1691,6 +1723,7 @@ def _output_spec(request: ProcessRequest) -> OutputSpec:
         album_description=_wants_album_description(request),
         prefix_part_titles=request.prefix_part_titles,
         split_works=tuple(request.split_works),
+        custom_tracks=tuple((entry.position, entry.title) for entry in request.custom_tracks),
     )
 
 

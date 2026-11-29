@@ -112,7 +112,7 @@ assert.ok(/updateTrackEnd\(idx, \$event\.target\.value, \$event\.target\)/.test(
 // ---- the controls the brief asks for are there; leftovers of the old cards are not ----
 for (const needle of ['setTrackLength(', 'auditionCut(idx, \'start\')', 'auditionCut(idx, \'end\')', 'toggleTrackPlay(idx)', 'toggleTrackIgnored(track)',
     'deleteTrack(track.number)', 'reverseMapping()', 'snapToDiscogs()', 'showTrackCountMismatch', 'processFile()', 'availableFormats', 'toggleRumble()', 'setDeclick(level.id)',
-    'setMapping(idx']) {
+    'onMappingSelect(idx']) {   // the dropdown's handler: maps the row, or opens the custom-track form
     assert.ok(section.includes(needle), needle);
 }
 assert.ok(html.includes('x-show="showSupportAsk"') && html.includes('hideSupportAsk()'), 'the support note stays in the success card');

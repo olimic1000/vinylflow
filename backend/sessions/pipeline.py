@@ -32,7 +32,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from audio_processor import OUTPUT_FORMATS, AudioProcessor, Track
 from album_description import STATUS_ERROR, STATUS_FOUND, compose_comment
-from metadata_handler import MetadataHandler
+from metadata_handler import MetadataHandler, with_custom_tracks
 
 from .events import OutputSpec, ProcessingRun, ProgressEvent
 from .session import Session, SessionState
@@ -72,6 +72,10 @@ def run(
         release = metadata_handler.get_release_by_id(release_id)
         if not release:
             raise RuntimeError("Failed to fetch Discogs release")
+        # A per-job copy (the cached release is shared, never mutated); it keeps the release's id
+        # and master id, which the album-description lookup below uses.
+        if spec.custom_tracks:
+            release = with_custom_tracks(release, spec.custom_tracks, spec.split_works)
 
         session.link_release(release)
         session.mark_processing(run_record)

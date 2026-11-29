@@ -98,8 +98,9 @@ class ReleaseNotFound(Exception):
     """Discogs answered that the release does not exist (HTTP 404)."""
 
 
-# A lettered vinyl position a part may have: side letters + number, optionally a sub-index
-# ("A2", "B4a", "B4.a", "B4-a", "B4.1", "B4-2").
+# A lettered vinyl position a part, a custom track or a renamed track may have: side letters + number,
+# optionally a sub-index ("A2", "B4a", "B4.a", "B4-a", "B4.1", "B4-2").  The request model (api.CUSTOM_TRACK_POSITION)
+# and app.js (POSITION_RE) use the same pattern, so a rename never reaches the server as a 422.
 PART_POSITION_PATTERN = re.compile(r"^[A-Z]+\d+(?:[.\-]?[a-z]+|[.\-]\d+)?$")
 
 
@@ -131,6 +132,7 @@ class DiscogsTrack:
         self.parts = list(parts or [])
         self.shares_position = False  # a part position is also another track's (set by DiscogsRelease)
         self.work: Optional[str] = None  # umbrella title, set on a track resolved from a part
+        self.custom = False  # added by the user (``with_custom_tracks``), not listed on Discogs
         self.title = title
         self.duration_str = duration
         self.duration_seconds = self._parse_duration(duration)
@@ -339,6 +341,56 @@ class DiscogsRelease:
 
     def __repr__(self):
         return f"DiscogsRelease({self.artist} - {self.title}, {len(self.tracks)} tracks)"
+
+
+def with_custom_tracks(release: DiscogsRelease, custom_tracks, split_works=()) -> DiscogsRelease:
+    """A per-job copy of ``release`` with the user's own tracks and renames applied.
+
+    ``custom_tracks`` is ``[(position, title), ...]``.  A position the release already has
+    gets the new title (duration, credits, artist and parts are kept); any other position
+    becomes a new ``DiscogsTrack`` inserted in side/number order, credited to the release
+    artist.  A position inside the parts of an index track the user split (and that can be split)
+    renames that part, inside a copy of its umbrella; for any other work it is a new track.  The
+    umbrella of a split work is one track here, so a new track sorts before or after the whole work,
+    never inside it.  An umbrella shares its first part's position: that position means the
+    part only for an umbrella listed in ``split_works`` (as in ``_find_discogs_track``),
+    else the whole work.  The release is cached and shared between jobs, so it is never
+    mutated.
+    """
+    split = set(split_works or [])
+    result = copy.copy(release)
+    tracks = list(release.tracks)
+    for position, title in custom_tracks:
+        top = next((i for i, t in enumerate(tracks)
+                    if t.position == position and not (t.position in split and t.splittable)), None)
+        part_owner = None
+        if top is None:
+            # Only the parts of a work the user split are rows the client shows (a hidden part of a
+            # work that cannot be split must not be retitled by a custom track at its position)
+            part_owner = next((i for i, t in enumerate(tracks)
+                               if t.position in split and t.splittable
+                               and any(p.get("position") == position for p in t.parts)), None)
+        if top is not None:
+            tracks[top] = copy.copy(tracks[top])
+            tracks[top].title = title
+        elif part_owner is not None:
+            renamed = copy.copy(tracks[part_owner])
+            renamed.parts = [{**p, "title": title} if p.get("position") == position else p
+                             for p in renamed.parts]
+            tracks[part_owner] = renamed
+        else:
+            key = position_sort_key(position)
+            at = 0
+            for i, t in enumerate(tracks):
+                if position_sort_key(t.position) <= key:
+                    at = i + 1
+            # On a compilation the release artist is "Various": the new track has no artist of its own
+            # then, so its ARTIST tag is left out rather than written as "Various".
+            new_track = DiscogsTrack(position, title, artist="" if release.various_artists else release.artist)
+            new_track.custom = True
+            tracks.insert(at, new_track)
+    result.tracks = tracks
+    return result
 
 
 class MetadataHandler:
@@ -995,7 +1047,9 @@ class MetadataHandler:
         various = getattr(release, "various_artists", False)
         artist = release.artist
         if various:
-            artist = getattr(discogs_track, "artist", "") or release.artist
+            artist = getattr(discogs_track, "artist", "")
+            if not artist and not getattr(discogs_track, "custom", False):
+                artist = release.artist
 
         classical = {}
         if any(str(genre).lower() == "classical" for genre in getattr(release, "genres", None) or []):
@@ -1067,7 +1121,8 @@ class MetadataHandler:
 
     def _apply_vorbis(self, audio: FLAC, tags: TagSet) -> None:
         """Write a TagSet to a FLAC file using Vorbis comments."""
-        audio["ARTIST"] = tags.artist
+        if tags.artist:
+            audio["ARTIST"] = tags.artist
         if tags.album_artist:
             audio["ALBUMARTIST"] = tags.album_artist
         audio["ALBUM"] = tags.album
@@ -1110,7 +1165,8 @@ class MetadataHandler:
     def _apply_id3(self, audio, tags: TagSet) -> None:
         """Write a TagSet to an ID3v2-tagged file (MP3 or AIFF)."""
         audio.tags["TIT2"] = TIT2(encoding=3, text=tags.title)
-        audio.tags["TPE1"] = TPE1(encoding=3, text=tags.artist)
+        if tags.artist:
+            audio.tags["TPE1"] = TPE1(encoding=3, text=tags.artist)
         audio.tags["TALB"] = TALB(encoding=3, text=tags.album)
         if tags.album_artist:
             audio.tags["TPE2"] = TPE2(encoding=3, text=tags.album_artist)
