@@ -505,7 +505,7 @@
                                 <option :value="level.id" :selected="config.declick === level.id" x-text="level.label"></option>
                             </template>
                         </select>
-                        <p class="text-xs mt-1" style="color: #5E5E5A;">Same setting as the Audio processing panel. Stronger settings catch fainter clicks but take longer to process.</p>
+                        <p class="text-xs mt-1" style="color: #5E5E5A;">Same setting as the Audio processing panel. Stronger settings catch fainter clicks but take longer to process. Above 48 kHz, Medium and Strong run as Light.</p>
                     </div>
                     <div>
                         <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
@@ -1251,7 +1251,7 @@
                                                 x-text="(declick === level.id ? '✓ ' : '') + level.label"></button>
                                     </template>
                                 </div>
-                                <p class="mt-2 text-xs" style="color: #5E5E5A;">Stronger settings catch fainter clicks but take longer to process.</p>
+                                <p class="mt-2 text-xs" style="color: #5E5E5A;">Stronger settings catch fainter clicks but take longer to process. Above 48 kHz, Medium and Strong run as Light.</p>
                             </div>
                         </div>
 

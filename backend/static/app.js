@@ -35,6 +35,9 @@ const MIN_TRACK_LENGTH = 1;
 const SPACE_OWNING_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
 // Set once the document listeners exist (init() runs twice on the page)
 let globalListenersBound = false;
+// Tail of the panel's save requests (see saveExportDefault). Module-level, not on the Alpine
+// object: Alpine proxies objects, and a proxied Promise throws on `.then`.
+let exportDefaultSaveChain = Promise.resolve();
 // Where the player volume (0-1) is remembered between sessions
 // The server refuses an imported source that vanished (410) or changed since its import (409)
 const SOURCE_REFUSED_STATUSES = new Set([409, 410]);
@@ -638,7 +641,16 @@ function vinylApp() {
          * and mirror the reply into `config`, so the Settings dialog shows the same value.
          * Also keeps the Settings snapshot current, so Cancel never undoes a panel change.
          */
-        async saveExportDefault(update) {
+        saveExportDefault(update) {
+            // One PUT at a time: the server saves in click order and the last reply is mirrored
+            // last, so quick clicks whose replies would swap can't leave `config` stale.
+            const save = exportDefaultSaveChain.then(() => this.putExportDefault(update));
+            exportDefaultSaveChain = save;
+            return save;
+        },
+
+        /** One panel save (never rejects); see saveExportDefault, which serializes these. */
+        async putExportDefault(update) {
             try {
                 const response = await fetch('/api/config', {
                     method: 'PUT',

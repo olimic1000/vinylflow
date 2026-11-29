@@ -69,6 +69,7 @@ class FakeAudio:
         Path(output).write_bytes(b"fake-audio")
         self.extract_calls.append((Path(output), track.vinyl_number))
         self.extract_kwargs.append(kwargs)
+        return True  # the real extract_track reports success with True
 
 
 @dataclass
@@ -196,6 +197,38 @@ def test_extract_failure_marks_session_failed(session, spec):
     assert session.last_run is not None
     assert "ffmpeg" in (session.last_run.error or "")
     assert events[-1].phase == "error"
+
+
+def test_a_failed_extraction_fails_the_job_and_leaves_no_file(session, spec):
+    class TimingOutAudio:
+        """Like a real ffmpeg timeout: leaves a partial temp file and returns False."""
+
+        def __init__(self) -> None:
+            self.extracted: list[Path] = []
+
+        def extract_track(self, source, track, output, output_format, **kwargs):
+            Path(output).write_bytes(b"partial")
+            self.extracted.append(Path(output))
+            return False
+
+    audio = TimingOutAudio()
+    metadata = FakeMetadata(release=FakeRelease(id=99))
+    events: list[ProgressEvent] = []
+
+    with pytest.raises(RuntimeError, match="Could not extract track A1"):
+        pipeline.run(
+            session=session, spec=spec, release_id=99,
+            audio_processor=audio, metadata_handler=metadata, on_progress=events.append,
+        )
+
+    assert session.state == SessionState.FAILED
+    assert "A1" in (session.last_run.error or "")
+    assert events[-1].phase == "error"
+    album_folder = spec.output_dir / "Test Artist - Test Album"
+    assert not audio.extracted[0].exists()
+    assert not list(album_folder.glob("*.flac"))
+    assert metadata.tag_calls == []
+    assert len(audio.extracted) == 1  # the next track was never attempted
 
 
 def test_pipeline_requires_boundaries(session, spec):

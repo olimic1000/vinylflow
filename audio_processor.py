@@ -78,7 +78,8 @@ def parse_duration_header(ffmpeg_stderr: str) -> Optional[float]:
 
 
 _STREAM_AUDIO_RE = re.compile(r"Stream #\S+.*?Audio:\s*([^\n]*)")
-_PCM_CODEC_RE = re.compile(r"\bpcm_([suf])(\d+)(?:le|be)\b")
+# The endianness suffix is absent for 8-bit codecs (``pcm_u8``, ``pcm_s8``).
+_PCM_CODEC_RE = re.compile(r"\bpcm_([suf])(\d+)(?:le|be)?\b")
 _BIT_ANNOTATION_RE = re.compile(r"\((\d+) bit\)")
 
 
@@ -162,9 +163,15 @@ RUMBLE_FILTER = "highpass=f=15"
 # and the AR window ``w`` (ms) drive transient damage far more than ``t``; a short
 # window (w=30) keeps drum hits intact while a lower threshold ``t`` finds fainter
 # clicks, but t<=1.2 becomes ~20x slower (false positives), so Strong stops at 1.5.
+# Numbers at 44.1 kHz (they hold up to 48 kHz):
 #   light  (t=2.5, b=3, w=30)       ~88% removed, damage 0.020
-#   medium (t=1.8, b=3, w=30)       ~96% removed, damage 0.043, as fast as light
-#   strong (t=1.5, b=3, w=30)       ~98% removed, damage 0.063, ~5x slower than light
+#   medium (t=1.8, b=3, w=30)       ~96% removed, damage 0.043, about as fast as light
+#   strong (t=1.5, b=3, w=30)       ~98% removed, damage 0.063, a few times slower than light (content-dependent)
+# Above 48 kHz this breaks down (96 kHz, same signal): medium 0.94 removed / damage
+# 0.166 and strong 0.93 / 0.247 (both over the 0.15 bound, strong no better than
+# medium); on a real record upsampled to 96 kHz medium takes ~0.18 s and strong ~3.9 s
+# per second of audio (Light ~0.05 s).  So above DECLICK_MAX_RATE_FOR_STRONGER_HZ Medium and
+# Strong run as Light (``effective_declick``); Light at 96 kHz measures 0.85 / 0.056.
 # LEGACY_LIGHT (documentation only, not used): the original Clean Up setting was
 # "adeclick=t=3:b=3" (86% removed, damage 0.073).  It removed fewer clicks *and*
 # damaged transients more than medium, so Light was retuned to a shorter AR window:
@@ -182,6 +189,37 @@ DECLICK_PRESETS = {
     "strong": "adeclick=t=1.5:b=3:w=30",
 }
 DECLICK_LEVELS = ("off",) + tuple(DECLICK_PRESETS)
+
+# Sample rate above which Medium and Strong click removal fall back to Light.
+DECLICK_MAX_RATE_FOR_STRONGER_HZ = 48000
+
+
+def effective_declick(declick: str, sample_rate: Optional[int]) -> str:
+    """The click-removal strength that actually runs for a source at ``sample_rate``.
+
+    Medium/Strong become Light above 48 kHz: there they run several times slower (Strong
+    up to ~4x real time) and damage transients more than at 44.1 kHz (measurements above
+    ``DECLICK_PRESETS``).
+    An unknown rate leaves the choice unchanged.
+    """
+    if declick in ("medium", "strong") and sample_rate and sample_rate > DECLICK_MAX_RATE_FOR_STRONGER_HZ:
+        return "light"
+    return declick
+
+
+# ffmpeg time allowed for one track extraction, a guard against a hung ffmpeg: never under
+# the floor, else four seconds per second of audio, scaled up for rates above 48 kHz (the
+# filters cost more per second). Generous on purpose: Strong on noisy 48 kHz material took
+# ~0.25 s per second of audio on a fast machine, and a NAS CPU can be several times slower.
+EXTRACT_TIMEOUT_MIN_S = 600
+EXTRACT_TIMEOUT_PER_AUDIO_S = 4.0
+EXTRACT_TIMEOUT_BASE_RATE_HZ = 48000
+
+
+def extract_timeout_s(duration_s: float, sample_rate: Optional[int]) -> float:
+    """Timeout in seconds for extracting ``duration_s`` of audio at ``sample_rate``."""
+    rate_factor = max(1.0, sample_rate / EXTRACT_TIMEOUT_BASE_RATE_HZ) if sample_rate else 1.0
+    return max(EXTRACT_TIMEOUT_MIN_S, duration_s * EXTRACT_TIMEOUT_PER_AUDIO_S * rate_factor)
 
 # Legacy ``restoration_level`` 1 (rumble + clicks) -> (rumble, declick).
 LEGACY_RESTORE = (True, "light")
@@ -592,6 +630,9 @@ class AudioProcessor:
         if output_format in ("flac", "aiff"):
             source_depth = self.get_source_bit_depth(input_file) if bit_depth == "source" else None
             depth = target_bit_depth(bit_depth, source_depth)
+        # Probed once per source (cached); the rate picks the click-removal strength and timeout.
+        _, source_rate = self.probe_info(input_file)
+        declick = effective_declick(declick, source_rate)
         # Dither only when processing runs; an unprocessed 16 -> 16 cut stays bit-exact.
         parts = split_export_filters(
             rumble,
@@ -638,7 +679,11 @@ class AudioProcessor:
         ])
 
         try:
-            result = run_ffmpeg(args, capture_output=True, timeout=600)
+            result = run_ffmpeg(
+                args,
+                capture_output=True,
+                timeout=extract_timeout_s(track.duration, source_rate),
+            )
 
             if result.returncode != 0:
                 print(f"Error: ffmpeg failed: {result.stderr}")
@@ -666,7 +711,7 @@ class AudioProcessor:
             return True
 
         except subprocess.TimeoutExpired:
-            print(f"Error: Track extraction timed out")
+            print(f"Error: extracting {output_file.name} timed out after {extract_timeout_s(track.duration, source_rate):.0f} s")
             return False
         except Exception as e:
             print(f"Error extracting track: {e}")

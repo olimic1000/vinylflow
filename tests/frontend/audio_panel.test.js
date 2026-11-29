@@ -166,6 +166,23 @@ process.on('exit',()=>{ if(!finished){ console.error('audio panel test did not f
     // short window: the dialog scrolls and Save stays visible
     assert.ok(/max-height: 90vh/.test(html) && /overflow-y-auto/.test(html) && /sticky bottom-0/.test(html));
   }
+  // ---- two quick panel clicks: saves are serialized, so the last click's reply is the last mirrored ----
+  { // Manually answered replies: the server saves in the order the PUTs arrive.
+    const pending=[]; const sent=[];
+    global.fetch=(url,opt={})=>new Promise(resolve=>{
+      if(opt.method==='PUT') sent.push(JSON.parse(opt.body));
+      pending.push(()=>resolve({ok:true,json:async()=>({rumble_filter:false,declick:sent[sent.length-1].declick})}));
+    });
+    const a=mk(); a.openSettings();
+    a.setDeclick('medium'); a.setDeclick('strong'); await tick();
+    assert.deepStrictEqual(sent,[{declick:'medium'}],'the second PUT waits for the first reply');
+    pending.shift()(); await tick(); await tick();
+    assert.deepStrictEqual(sent,[{declick:'medium'},{declick:'strong'}],'sent once the first settled, in click order');
+    pending.shift()(); await tick(); await tick();
+    assert.strictEqual(a.declick,'strong');
+    assert.strictEqual(a.config.declick,'strong','config mirrors the last reply');
+    assert.strictEqual(a.settingsSnapshot.declick,'strong','so does the open Settings snapshot');
+  }
   finished=true;
   console.log('audio panel ok');
 })().catch(error=>{console.error(error);process.exit(1);});

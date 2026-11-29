@@ -37,6 +37,28 @@ def test_parse_source_bit_depth(line, expected):
     assert parse_source_bit_depth(f"  Duration: 00:00:03.00\n  {line}\n") == expected
 
 
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        # 8-bit PCM codec names carry no endianness suffix.
+        ("Stream #0:0: Audio: pcm_u8 ([1][0][0][0] / 0x0001), 44100 Hz, stereo, u8, 705 kb/s", 8),
+        ("Stream #0:0: Audio: pcm_s8, 44100 Hz, stereo, s8, 705 kb/s", 8),
+    ],
+)
+def test_parse_source_bit_depth_8_bit(line, expected):
+    assert parse_source_bit_depth(f"  {line}\n") == expected
+
+
+@pytest.mark.parametrize(
+    "codec",
+    ["pcm_bluray", "pcm_s16le_planar", "pcm_s24daud", "pcm_s16be_planar", "pcm_dvd"],
+)
+def test_parse_source_bit_depth_ignores_other_pcm_names(codec):
+    """Word boundaries: only exact ``pcm_<s|u|f><bits>[le|be]`` names are read."""
+    line = f"Stream #0:0: Audio: {codec}, 48000 Hz, stereo, s16, 1536 kb/s"
+    assert parse_source_bit_depth(line) is None
+
+
 def test_parse_source_bit_depth_unknown():
     assert parse_source_bit_depth("") is None
     assert parse_source_bit_depth(None) is None
@@ -124,6 +146,14 @@ def _export(src, out, fmt, setting="source", **processing):
     )
     assert ok
     return out
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("fmt", ["flac", "aiff"])
+def test_8_bit_source_exports_at_16_bit(tmp_path, fmt):
+    src = _write_wav(tmp_path / "u8.wav", "pcm_u8")
+    out = _export(src, tmp_path / f"o.{fmt}", fmt)
+    assert _depth_of(out) == 16
 
 
 @needs_ffmpeg

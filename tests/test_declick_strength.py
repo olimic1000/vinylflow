@@ -58,3 +58,14 @@ def test_every_preset_removes_most_clicks(table):
 def test_transient_damage_stays_bounded(table):
     for name, (_, damage) in table.items():
         assert damage < TRANSIENT_DAMAGE_BOUND, f"{name}: transient damage {damage:.3f}"
+
+
+HIGH_RATE = 96000
+
+
+def test_light_holds_up_at_96k():
+    """Light is what Medium/Strong fall back to above 48 kHz, so it must work there
+    (measured 0.850 removed / 0.056 damage).  Medium/Strong are not run at 96 kHz: minutes."""
+    removed, damage = measure(DECLICK_PRESETS["light"], make_signals(sr=HIGH_RATE), sr=HIGH_RATE)
+    assert removed >= 0.75, f"light at 96 kHz removes {removed:.3f}"
+    assert damage < TRANSIENT_DAMAGE_BOUND, f"light at 96 kHz damage {damage:.3f}"
