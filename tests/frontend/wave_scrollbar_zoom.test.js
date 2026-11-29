@@ -1,8 +1,8 @@
 // Custom waveform scrollbar (waveView fractions, track press, thumb drag) and Cmd/Ctrl + wheel
 // zoom around the pointer.  Fakes: the scroll element is a plain object with the geometry
 // WaveSurfer's scroller has (clientWidth = view, scrollWidth = whole zoomed waveform); the
-// waveform records its event handlers and zoom calls; `document.getElementById('waveform')`
-// is a container that only stores its wheel listeners so the test can fire and count them.
+// waveform records its event handlers and zoom calls; `document.getElementById('waveform-area')`
+// is a container (the waveform area) that only stores its listeners so the test can fire and count them.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -12,7 +12,7 @@ const DURATION = 100;   // seconds
 function setup({ clientWidth = 1000, scrollWidth = 5000, scrollLeft = 0 } = {}) {
     const container = { listeners: [], addEventListener(type, fn) { this.listeners.push({ type, fn }); },
         removeEventListener(type, fn) { this.listeners = this.listeners.filter(l => !(l.type === type && l.fn === fn)); } };
-    global.document = { getElementById: id => (id === 'waveform' ? container : null), addEventListener() {} };
+    global.document = { getElementById: id => (id === 'waveform-area' ? container : null), addEventListener() {}, removeEventListener() {} };
     const scroller = { clientWidth, scrollWidth, scrollLeft, listeners: {},
         addEventListener(type, fn) { this.listeners[type] = fn; },
         removeEventListener(type) { delete this.listeners[type]; },
@@ -132,9 +132,10 @@ t.app.waveform = {};
 const stale = wheelEvent();
 wheelFn(stale);
 assert.strictEqual(stale.prevented, false, 'a stale waveform does not hijack the wheel');
-assert.ok(t.container.listeners.length === 1 && t.scroller.listeners.scroll);
+assert.deepStrictEqual(t.container.listeners.map(l => l.type).sort(), ['gesturechange', 'gestureend', 'gesturestart', 'wheel']);
+assert.ok(t.scroller.listeners.scroll);
 fire(t.handlers, 'destroy');
-assert.strictEqual(t.container.listeners.length, 0, 'wheel listener removed on destroy');
+assert.strictEqual(t.container.listeners.length, 0, 'wheel and gesture listeners removed on destroy');
 assert.strictEqual(t.scroller.listeners.scroll, undefined, 'scroll listener removed on destroy');
 // destroyWaveform hides the scrollbar again for the next recording
 t = setup();
