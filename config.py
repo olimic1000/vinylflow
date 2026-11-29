@@ -117,6 +117,14 @@ class Config:
             json_settings.get("ALBUM_DESCRIPTION", os.getenv("ALBUM_DESCRIPTION")), False
         )
 
+        # Loudness: one gain for the album (off), ReplayGain 2.0 tags (on)
+        self.album_gain = self._as_bool(
+            json_settings.get("ALBUM_GAIN", os.getenv("ALBUM_GAIN")), False
+        )
+        self.replaygain = self._as_bool(
+            json_settings.get("REPLAYGAIN", os.getenv("REPLAYGAIN")), True
+        )
+
     @staticmethod
     def _as_bool(value, default: bool) -> bool:
         if value is None or value == "":
@@ -247,6 +255,12 @@ class Config:
 
     def save_declick(self, level: str) -> bool:
         return self._write_settings({'DECLICK': level})
+
+    def save_album_gain(self, enabled: bool) -> bool:
+        return self._write_settings({'ALBUM_GAIN': bool(enabled)})
+
+    def save_replaygain(self, enabled: bool) -> bool:
+        return self._write_settings({'REPLAYGAIN': bool(enabled)})
 
     def save_bit_depth(self, bit_depth: str) -> bool:
         return self._write_settings({'BIT_DEPTH': bit_depth})

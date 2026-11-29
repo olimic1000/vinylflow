@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,8 @@ class OutputSpec:
     flac_compression: int = 5
     rumble_filter: bool = False
     declick: str = "off"  # off | light | medium | strong
+    album_gain: bool = False  # one gain for the whole recording's tracks, to about -14 LUFS
+    replaygain: bool = True  # write ReplayGain 2.0 track + album tags on the final files
     bit_depth: str = "source"  # source | 24 (FLAC/AIFF)
     track_numbering: str = "sequential_disc_per_lp"
     album_description: bool = False  # Wikipedia lead paragraph in the Comment tag
@@ -57,3 +60,8 @@ class ProcessingRun:
     final_fraction: float = 0.0
     message: str = ""
     error: Optional[str] = None
+    # Every distinct ``Warning:`` progress message of the run, in order: the live message is replaced
+    # by the next step within moments, so the job keeps them for the client to show on completion.
+    warnings: list[str] = field(default_factory=list)
+    # Identifies this run: a client tab that did not start it dedupes its warning toasts per run, not per file.
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex)

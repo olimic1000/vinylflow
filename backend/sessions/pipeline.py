@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -30,7 +31,16 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from audio_processor import OUTPUT_FORMATS, AudioProcessor, Track
+from audio_processor import (
+    OUTPUT_FORMATS,
+    AudioProcessor,
+    Loudness,
+    Track,
+    album_gain_db,
+    format_replaygain_gain,
+    format_replaygain_peak,
+    replaygain_gain_db,
+)
 from album_description import STATUS_ERROR, STATUS_FOUND, compose_comment
 from metadata_handler import MetadataHandler
 
@@ -117,6 +127,12 @@ def run(
         output_files: list[str] = []
         total = len(tracks)
 
+        # One gain for every track, measured once on the active ranges after the clean-up
+        # filters; the shared chain then also dithers a 16-bit target.
+        gain_db = None
+        if spec.album_gain:
+            gain_db = _measure_album_gain(session, spec, tracks, audio_processor, on_progress)
+
         for i, track in enumerate(tracks):
             fraction = 0.4 + (i / total) * 0.5
             on_progress(
@@ -138,6 +154,7 @@ def run(
                 spec.output_format,
                 rumble=spec.rumble_filter,
                 declick=spec.declick,
+                gain_db=gain_db,
                 bit_depth=spec.bit_depth,
             )
             if not extracted:
@@ -159,6 +176,12 @@ def run(
             temp_output.rename(final_path)
 
             output_files.append(final_path.name)
+
+        if spec.replaygain:
+            _write_replaygain_tags(
+                [album_folder / name for name in output_files],
+                spec.output_format, audio_processor, metadata_handler, on_progress,
+            )
 
         session.mark_complete(album_folder, output_files)
 
@@ -182,6 +205,119 @@ def run(
         if session.state == SessionState.PROCESSING:
             session.mark_failed(str(e))
         raise
+
+
+def _measure_album_gain(session, spec, tracks, audio_processor, on_progress):
+    """Measure the active track ranges (post clean-up filters) and return the album
+    gain in dB, or None (with a progress warning) if it can't be measured."""
+    on_progress(
+        ProgressEvent(
+            phase="measuring_loudness",
+            fraction=0.32,
+            message="Measuring album loudness...",
+        )
+    )
+    try:
+        loudness = audio_processor.measure_ranges(
+            session.source_audio,
+            [(t.start, t.end) for t in tracks],
+            spec.rumble_filter,
+            spec.declick,
+        )
+        gain = album_gain_db(loudness)
+    except Exception:
+        traceback.print_exc()
+        gain = None
+        loudness = None
+
+    if gain is None:
+        message = "Warning: could not measure album loudness - album gain skipped"
+    else:
+        message = f"Album gain {gain:+.1f} dB (from {loudness.integrated:.1f} LUFS)"
+    on_progress(ProgressEvent(phase="measuring_loudness", fraction=0.38, message=message))
+    return gain
+
+
+def _write_replaygain_tags(paths, output_format, audio_processor, metadata_handler, on_progress):
+    """Tag exactly the files this job wrote (``paths``; never a glob of the folder, which may
+    hold older exports) with ReplayGain 2.0 track and album values, measured on the finished
+    files.  Measurement or tagging failures skip the tags with a ``Warning:`` progress
+    event; they never fail the job.
+    """
+    # Two cuts on one position share an output file: it counts (and is tagged) once.
+    paths = list(dict.fromkeys(paths))
+    total = len(paths)
+    if total == 0:
+        return False
+    per_file = []
+    for i, path in enumerate(paths):
+        on_progress(
+            ProgressEvent(
+                phase="replaygain",
+                fraction=0.9 + (i / total) * 0.04,
+                message=f"Measuring loudness for ReplayGain {i + 1}/{total}...",
+                track_index=i + 1,
+                track_total=total,
+            )
+        )
+        try:
+            per_file.append(audio_processor.measure_file(path))
+        except Exception:
+            traceback.print_exc()
+            per_file.append(None)
+
+    on_progress(
+        ProgressEvent(
+            phase="replaygain",
+            fraction=0.94,
+            message="Measuring album loudness for ReplayGain...",
+        )
+    )
+    try:
+        album = audio_processor.measure_files(paths)
+        if album is not None:
+            # The album peak is never below any track's own peak.
+            album = Loudness(album.integrated, max([album.true_peak] + [loud.true_peak for loud in per_file if loud]))
+    except Exception:
+        traceback.print_exc()
+        album = None
+
+    album_gain = format_replaygain_gain(replaygain_gain_db(album)) if album else None
+    album_peak = format_replaygain_peak(album.true_peak) if album else None
+
+    write_failures = 0
+    for path, loud in zip(paths, per_file):
+        if loud is None and album is None:
+            continue  # nothing to write for this file
+        try:
+            ok = metadata_handler.write_replaygain(
+                path,
+                output_format,
+                format_replaygain_gain(replaygain_gain_db(loud)) if loud else None,
+                format_replaygain_peak(loud.true_peak) if loud else None,
+                album_gain,
+                album_peak,
+            )
+        except Exception:
+            traceback.print_exc()
+            ok = False
+        write_failures += 0 if ok else 1
+
+    # Say what actually happened; each problem is named, none fails the job.
+    problems = []
+    if album is None:
+        problems.append("album tags skipped (album loudness could not be measured)")
+    unmeasured = sum(1 for loud in per_file if loud is None)
+    if unmeasured:
+        problems.append(f"track tags missing for {unmeasured} of {total} files")
+    if write_failures:
+        problems.append(f"tags could not be written for {write_failures} of {total} files")
+    if problems:
+        message = "Warning: ReplayGain " + "; ".join(problems)
+    else:
+        message = f"ReplayGain tags written (album {album_gain})"
+    on_progress(ProgressEvent(phase="replaygain", fraction=0.98, message=message))
+    return not problems
 
 
 def _lookup_album_comment(metadata_handler, release_id, master_id, on_progress):

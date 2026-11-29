@@ -1,4 +1,4 @@
-// Audio processing panel (rumble filter + click & pop removal): state, immediate persistence,
+// Audio processing panel (rumble filter, click & pop removal, album gain, ReplayGain tags): state, immediate persistence,
 // Settings mirroring (Cancel restores what was saved), the export request, and the markup.
 const fs=require('fs'), assert=require('assert'), path=require('path');
 const root=path.join(__dirname,'..','..','backend','static');
@@ -9,7 +9,7 @@ const vinylApp=new Function(src+';return vinylApp;')();
 
 // Fake backend: remembers PUT bodies, applies them like the real /api/config.
 function fakeServer(initial={}){
-  const state={rumble_filter:false,declick:'off',bit_depth:'source',output_dir:'/out',...initial};
+  const state={rumble_filter:false,declick:'off',album_gain:false,replaygain:true,bit_depth:'source',output_dir:'/out',...initial};
   const puts=[];
   global.fetch=async(url,opt={})=>{
     if(opt.method==='PUT'){
@@ -36,6 +36,54 @@ process.on('exit',()=>{ if(!finished){ console.error('audio panel test did not f
     assert.strictEqual(a.normDeclick('brutal'),'off'); assert.strictEqual(a.normDeclick(undefined),'off');
     assert.strictEqual(a.normDeclick('strong'),'strong');
     assert.strictEqual(a.config.bit_depth,'source');
+    assert.strictEqual(a.albumGain,false,'album gain is off by default');
+    assert.strictEqual(a.replayGain,true,'ReplayGain tags are on by default');
+    assert.strictEqual(a.config.album_gain,false); assert.strictEqual(a.config.replaygain,true);
+  }
+  // ---- album gain and ReplayGain persist immediately as single fields and mirror into config ----
+  { const srv=fakeServer(); const a=mk();
+    a.toggleAlbumGain(); await tick();
+    assert.strictEqual(a.albumGain,true); assert.deepStrictEqual(srv.puts.pop(),{album_gain:true});
+    assert.strictEqual(a.config.album_gain,true);
+    a.toggleReplayGain(); await tick();
+    assert.strictEqual(a.replayGain,false); assert.deepStrictEqual(srv.puts.pop(),{replaygain:false});
+    assert.strictEqual(a.config.replaygain,false);
+    a.toggleReplayGain(); await tick();
+    assert.strictEqual(a.replayGain,true); assert.deepStrictEqual(srv.puts.pop(),{replaygain:true});
+    a.toggleAlbumGain(); await tick();
+    assert.strictEqual(a.albumGain,false); assert.deepStrictEqual(srv.puts.pop(),{album_gain:false});
+  }
+  // ---- a PUT reply that lacks a field never writes undefined into config ----
+  { fakeServer(); const a=mk(); await a.loadConfig();
+    a.config.album_gain=true; a.config.replaygain=false;
+    global.fetch=async()=>({ok:true,json:async()=>({rumble_filter:true,declick:'light'})});
+    a.toggleRumble(); await tick();
+    assert.strictEqual(a.config.rumble_filter,true);
+    assert.strictEqual(a.config.album_gain,true); assert.strictEqual(a.config.replaygain,false);
+  }
+  // ---- a failed save keeps both loudness choices, shows them in Settings and warns ----
+  { fakeServer(); const a=mk(); await a.loadConfig();
+    global.fetch=async()=>({ok:false,status:500,json:async()=>({})});
+    const quiet=console.error; console.error=()=>{};
+    a.toggleAlbumGain(); a.toggleReplayGain(); await tick(); console.error=quiet;
+    assert.strictEqual(a.albumGain,true); assert.strictEqual(a.replayGain,false);
+    assert.strictEqual(a.config.album_gain,true); assert.strictEqual(a.config.replaygain,false);
+    assert.strictEqual(a.toasts_.length,2); assert.strictEqual(a.toasts_[0].o.type,'warning');
+    a.openSettings(); a.closeSettings();
+    assert.strictEqual(a.config.album_gain,true,'Cancel keeps what the panel shows');
+  }
+  // ---- Settings: Cancel restores the saved loudness values; Save reaches the server and the panel ----
+  { const srv=fakeServer({album_gain:true,replaygain:false}); const a=mk(); await a.loadConfig();
+    assert.strictEqual(a.albumGain,true); assert.strictEqual(a.replayGain,false);
+    a.openSettings(); a.config.album_gain=false; a.config.replaygain=true; a.closeSettings();
+    assert.strictEqual(a.config.album_gain,true); assert.strictEqual(a.config.replaygain,false);
+    assert.strictEqual(a.albumGain,true); assert.strictEqual(a.replayGain,false,'the panel never saw the unsaved edit');
+    a.openSettings(); a.config.album_gain=false; a.config.replaygain=true; srv.puts.length=0; await a.saveConfig();
+    assert.strictEqual(srv.puts[0].album_gain,false); assert.strictEqual(srv.puts[0].replaygain,true);
+    assert.strictEqual(a.albumGain,false); assert.strictEqual(a.replayGain,true);
+    // a panel change saved while Settings is open is not undone by Cancel
+    a.openSettings(); a.toggleAlbumGain(); await tick(); a.closeSettings();
+    assert.strictEqual(a.config.album_gain,true); assert.strictEqual(a.albumGain,true);
   }
   // ---- each control persists immediately, as a single field ----
   { const srv=fakeServer(); const a=mk();
@@ -136,7 +184,7 @@ process.on('exit',()=>{ if(!finished){ console.error('audio panel test did not f
   }
   // ---- the export request carries the panel values and no legacy field ----
   { fakeServer(); const a=mk();
-    a.rumbleFilter=true; a.declick='strong';
+    a.rumbleFilter=true; a.declick='strong'; a.albumGain=true; a.replayGain=false;
     a.selectedRelease={id:5,tracks:[{position:'A1'}]}; a.customMapping=[0];
     a.detectedTracks=[{number:1,start:0,end:100,duration:100,ignored:false}];
     a.uploadedFiles=[{id:'f',status:'ready'}];
@@ -145,6 +193,7 @@ process.on('exit',()=>{ if(!finished){ console.error('audio panel test did not f
     await a.processFile();
     clearInterval(a.processPollTimer); // processFile starts polling the job; this test only reads the request
     assert.strictEqual(body.rumble_filter,true); assert.strictEqual(body.declick,'strong');
+    assert.strictEqual(body.album_gain,true); assert.strictEqual(body.replaygain,false);
     assert.ok(!('restoration_level' in body));
   }
   // ---- markup ----
@@ -153,6 +202,10 @@ process.on('exit',()=>{ if(!finished){ console.error('audio panel test did not f
     assert.ok(!html.includes('Clean Up Clicks'), 'old Clean Up toggle gone');
     assert.ok(html.includes('toggleRumble()') && html.includes('setDeclick(level.id)'));
     assert.ok(/aria-pressed="rumbleFilter"/.test(html) && /:aria-pressed="declick === level\.id"/.test(html), 'pressed state exposed');
+    assert.ok(html.includes('toggleAlbumGain()') && html.includes('toggleReplayGain()'));
+    assert.ok(/:aria-pressed="albumGain"/.test(html) && /:aria-pressed="replayGain"/.test(html), 'pressed state exposed');
+    assert.ok(html.includes('Tags only: the audio is not changed.'));
+    assert.ok(html.includes('x-model="config.album_gain"') && html.includes('x-model="config.replaygain"'));
     assert.ok(html.includes('x-model="config.rumble_filter"') && html.includes('x-model="config.declick"') && html.includes('x-model="config.bit_depth"'));
     assert.ok(html.includes('Match source (recommended)') && html.includes('24-bit'));
     // Settings closes through closeSettings everywhere, so Cancel / Escape / click-away restore the saved copy
