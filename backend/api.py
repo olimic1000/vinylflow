@@ -136,6 +136,9 @@ def _serialize_job(session: Session) -> dict:
             out["tracks"] = list(run.output_files)
         if run.error:
             out["error"] = run.error
+    out["warnings"] = list(run.warnings) if run is not None else []
+    out["run_id"] = run.run_id if run is not None else None
+    out["filename"] = session.source_filename
     return out
 
 # Initialize config and handlers
@@ -345,6 +348,8 @@ class ProcessRequest(BaseModel):
     output_format: str = "flac"  # 'flac', 'mp3', or 'aiff'
     rumble_filter: Optional[bool] = None   # 15 Hz high-pass
     declick: Optional[DeclickLevel] = None  # click & pop removal strength
+    album_gain: Optional[bool] = None   # one gain for the whole recording's tracks, to about -14 LUFS; None = the saved setting
+    replaygain: Optional[bool] = None   # write ReplayGain 2.0 track + album tags; None = the saved setting
     restoration_level: int = 0   # an old open page still sends this: 1 = rumble + light (used only when neither field above is sent)
     album_description: Optional[bool] = None  # Wikipedia lead paragraph in the Comment tag; the request can only turn the saved setting off
 
@@ -358,6 +363,13 @@ def _resolve_cleanup(request: ProcessRequest) -> tuple:
     return bool(rumble), declick
 
 
+def _resolve_loudness(request: ProcessRequest) -> tuple:
+    """``(album_gain, replaygain)`` for a request: each field if sent, else the saved setting."""
+    album_gain = config.album_gain if request.album_gain is None else request.album_gain
+    replaygain = config.replaygain if request.replaygain is None else request.replaygain
+    return bool(album_gain), bool(replaygain)
+
+
 class ConfigUpdate(BaseModel):
     silence_threshold: Optional[float] = None
     min_silence_duration: Optional[float] = None
@@ -366,6 +378,8 @@ class ConfigUpdate(BaseModel):
     track_numbering: Optional[str] = None
     rumble_filter: Optional[bool] = None
     declick: Optional[DeclickLevel] = None
+    album_gain: Optional[bool] = None
+    replaygain: Optional[bool] = None
     bit_depth: Optional[BitDepthSetting] = None
     hide_support_ask: Optional[bool] = None
     album_description: Optional[bool] = None
@@ -1657,6 +1671,10 @@ _PHASE_TO_UI_STEP = {
 }
 
 
+# Progress messages with this prefix are problems the export survived; the job keeps them.
+PROGRESS_WARNING_PREFIX = "Warning:"
+
+
 def _wants_album_description(request: ProcessRequest) -> bool:
     """The saved setting, which a request may only turn off (``False``); it can never switch it on."""
     return bool(config.album_description) and request.album_description is not False
@@ -1682,32 +1700,53 @@ async def process_file_background(request: ProcessRequest):
         return
 
     rumble, declick = _resolve_cleanup(request)
+    album_gain, replaygain = _resolve_loudness(request)
     spec = OutputSpec(
         output_format=request.output_format,
         output_dir=Path(config.default_output_dir),
         flac_compression=config.default_flac_compression,
         rumble_filter=rumble,
         declick=declick,
+        album_gain=album_gain,
+        replaygain=replaygain,
         bit_depth=config.bit_depth,
         track_numbering=config.track_numbering,
         album_description=_wants_album_description(request),
     )
 
     loop = asyncio.get_running_loop()
+    # Until the Pipeline calls mark_processing (after the release fetch), session.last_run is still the
+    # previous export's record.  This job reports only its own run, so a re-export that fails that early
+    # never sends the earlier run's id and warnings as its own.
+    previous_run = session.last_run
+
+    def this_run():
+        run = session.last_run
+        return run if run is not previous_run else None
+
+    def job_fields() -> dict:
+        """Identity and warnings every job broadcast carries (a client may not have the file open)."""
+        run = this_run()
+        return {
+            "file_id": file_id,
+            "filename": session.source_filename,
+            "run_id": run.run_id if run is not None else None,
+            "warnings": list(run.warnings) if run is not None else [],
+        }
 
     async def emit(event: ProgressEvent) -> None:
-        run = session.last_run
+        run = this_run()
         if event.phase == "complete":
             await broadcast_message({
                 "type": "complete",
-                "file_id": file_id,
+                **job_fields(),
                 "output_path": str(run.output_folder) if run and run.output_folder else "",
                 "tracks": list(run.output_files) if run else [],
             })
         elif event.phase == "error":
             await broadcast_message({
                 "type": "error",
-                "file_id": file_id,
+                **job_fields(),
                 "message": event.message,
                 "recoverable": False,
             })
@@ -1717,15 +1756,20 @@ async def process_file_background(request: ProcessRequest):
                 run.message = event.message
             await broadcast_message({
                 "type": "progress",
-                "file_id": file_id,
+                **job_fields(),
                 "step": _PHASE_TO_UI_STEP.get(event.phase, event.phase),
                 "progress": event.fraction,
                 "message": event.message,
             })
 
     def on_progress(event: ProgressEvent) -> None:
-        # pipeline.run executes in a worker thread; bounce each event back
-        # to the main loop so broadcasts stay single-threaded.
+        # pipeline.run executes in a worker thread.  A warning is recorded on the run right here,
+        # synchronously: the pipeline may call mark_complete straight after this returns, and a
+        # status poll must not see "complete" without it while emit() waits for the event loop.
+        run = this_run()
+        if run is not None and event.message.startswith(PROGRESS_WARNING_PREFIX) and event.message not in run.warnings:
+            run.warnings.append(event.message)
+        # Bounce the event back to the main loop so broadcasts stay single-threaded.
         asyncio.run_coroutine_threadsafe(emit(event), loop)
 
     try:
@@ -1813,6 +1857,8 @@ async def get_config():
         "track_numbering": config.track_numbering,
         "rumble_filter": config.rumble_filter,
         "declick": config.declick,
+        "album_gain": config.album_gain,
+        "replaygain": config.replaygain,
         "bit_depth": config.bit_depth,
         "album_description": config.album_description,
         "import_dir": str(_import_dir()) if _import_dir() else None,  # read-only
@@ -1843,6 +1889,12 @@ async def update_config(updates: ConfigUpdate):
     if updates.declick is not None:
         config.declick = updates.declick
         config.save_declick(updates.declick)
+    if updates.album_gain is not None:
+        config.album_gain = updates.album_gain
+        config.save_album_gain(updates.album_gain)
+    if updates.replaygain is not None:
+        config.replaygain = updates.replaygain
+        config.save_replaygain(updates.replaygain)
     if updates.bit_depth is not None:
         config.bit_depth = updates.bit_depth
         config.save_bit_depth(updates.bit_depth)

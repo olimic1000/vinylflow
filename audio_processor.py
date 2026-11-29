@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Tuple, Optional
 
@@ -214,6 +215,8 @@ def effective_declick(declick: str, sample_rate: Optional[int]) -> str:
 EXTRACT_TIMEOUT_MIN_S = 600
 EXTRACT_TIMEOUT_PER_AUDIO_S = 4.0
 EXTRACT_TIMEOUT_BASE_RATE_HZ = 48000
+# Loudness measurements never get less than this (a whole album in one ffmpeg pass).
+MEASURE_TIMEOUT_MIN_S = 1800
 
 
 def extract_timeout_s(duration_s: float, sample_rate: Optional[int]) -> float:
@@ -247,11 +250,12 @@ def target_bit_depth(setting: str, source_depth: Optional[int]) -> int:
 def split_export_filters(
     rumble: bool,
     declick: str = "off",
+    gain_db: Optional[float] = None,
     dither_to_16: bool = False,
 ) -> Optional[Tuple[str, Optional[str]]]:
     """``(main_chain, dither)`` pieces of the export chain, or None when there is
     no processing.  ``main_chain`` is a double-precision conversion, then rumble ->
-    declick; ``dither`` is the trailing 16-bit conversion (None unless ``dither_to_16``).
+    declick -> a pure ``volume`` when ``gain_db`` is given; ``dither`` is the trailing 16-bit conversion (None unless ``dither_to_16``).
     Kept apart so padded cuts can trim between the two.
 
     The ``aformat`` comes first because ``highpass`` accepts 16-bit integer samples: with
@@ -262,6 +266,8 @@ def split_export_filters(
         if declick not in DECLICK_PRESETS:
             raise ValueError(f"unknown declick strength: {declick!r}")
         filters.append(DECLICK_PRESETS[declick])
+    if gain_db is not None:
+        filters.append(f"volume={gain_db:.3f}dB")
     if not filters:
         return None
     filters.insert(0, PROCESSING_FORMAT)
@@ -271,22 +277,101 @@ def split_export_filters(
 def build_export_filters(
     rumble: bool,
     declick: str = "off",
+    gain_db: Optional[float] = None,
     dither_to_16: bool = False,
 ) -> Optional[str]:
     """Build the ffmpeg ``-af`` chain used for export.
 
-    Order: double-precision conversion -> rumble filter -> click/pop removal (``declick`` = off|light|medium|strong).
-    When processing runs and ``dither_to_16`` is set, the chain ends with a
+    Order: double-precision conversion -> rumble filter -> click/pop removal (``declick`` = off|light|medium|strong)
+    -> a pure ``volume=<gain>dB`` when ``gain_db`` is given (album gain).  When processing runs and ``dither_to_16`` is set, the chain ends with a
     triangular-dithered 16-bit conversion.  Returns None when there is no
     processing (the chain is never just a dither, so unprocessed 16->16 stays
-    bit-exact).  No loudnorm: it levelled every track to the same loudness and
+    bit-exact).  Shared by export and album-gain measurement so the filter strings
+    live in one place.  No loudnorm: it levelled every track to the same loudness and
     resampled the output to 192 kHz.
     """
-    parts = split_export_filters(rumble, declick, dither_to_16)
+    parts = split_export_filters(rumble, declick, gain_db, dither_to_16)
     if parts is None:
         return None
     main, dither = parts
     return f"{main},{dither}" if dither else main
+
+
+# --- Loudness measurement (EBU R128 via ffmpeg ebur128=peak=true) -------------
+
+ALBUM_TARGET_LUFS = -14.0
+ALBUM_PEAK_CEILING_DBTP = -1.0
+REPLAYGAIN_REFERENCE_LUFS = -18.0
+
+# ebur128 reports -70.0 LUFS (its absolute gate floor) for silence.
+_SILENCE_FLOOR_LUFS = -69.9
+
+_EBUR_I_RE = re.compile(r"^\s*I:\s*(-?inf|-?\d+(?:\.\d+)?)\s*LUFS", re.MULTILINE)
+_EBUR_PEAK_RE = re.compile(r"^\s*Peak:\s*(-?inf|-?\d+(?:\.\d+)?)\s*dBFS", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class Loudness:
+    """Integrated loudness (LUFS) and true peak (dBTP) of some audio."""
+
+    integrated: float
+    true_peak: float
+
+
+def parse_ebur128_summary(ffmpeg_stderr: str) -> Optional[Loudness]:
+    """Parse the ``Summary:`` block printed by ``ebur128=peak=true``.
+
+    Only the text after the last ``Summary:`` is read, so the per-frame
+    log lines (which also contain ``I:``) are ignored.  Returns None when
+    there is no summary, or when the audio was silent (I at the -70 LUFS
+    floor, or an -inf value) so callers never compute a gain from nothing.
+    """
+    text = ffmpeg_stderr or ""
+    idx = text.rfind("Summary:")
+    if idx < 0:
+        return None
+    summary = text[idx:]
+    i_match = _EBUR_I_RE.search(summary)
+    p_match = _EBUR_PEAK_RE.search(summary)
+    if not i_match or not p_match:
+        return None
+    integrated = float(i_match.group(1))
+    peak = float(p_match.group(1))
+    if integrated != integrated or peak != peak:
+        return None
+    if integrated <= _SILENCE_FLOOR_LUFS or integrated in (float("inf"), float("-inf")):
+        return None
+    if peak in (float("inf"), float("-inf")):
+        return None
+    return Loudness(integrated=integrated, true_peak=peak)
+
+
+def album_gain_db(
+    loudness: Optional[Loudness],
+    target: float = ALBUM_TARGET_LUFS,
+    peak_ceiling: float = ALBUM_PEAK_CEILING_DBTP,
+) -> Optional[float]:
+    """Single gain (dB) taking the album to ``target`` LUFS without pushing
+    the true peak above ``peak_ceiling`` dBTP.  May be negative.  None (no gain
+    change) when nothing measurable, e.g. silence."""
+    if loudness is None:
+        return None
+    return min(target - loudness.integrated, peak_ceiling - loudness.true_peak)
+
+
+def replaygain_gain_db(loudness: Loudness) -> float:
+    """ReplayGain 2.0 gain: -18 LUFS reference minus integrated loudness."""
+    return REPLAYGAIN_REFERENCE_LUFS - loudness.integrated
+
+
+def format_replaygain_gain(gain_db: float) -> str:
+    """e.g. ``-3.20 dB`` / ``+1.05 dB``."""
+    return "%+.2f dB" % gain_db
+
+
+def format_replaygain_peak(true_peak_dbtp: float) -> str:
+    """Linear peak (1.0 = full scale) from a dBTP value, 6 decimals."""
+    return "%.6f" % (10 ** (true_peak_dbtp / 20.0))
 
 
 # Supported input formats
@@ -594,6 +679,91 @@ class AudioProcessor:
 
         return self.refine_tracks(db, best_tracks), best_info
 
+    # --- Loudness measurement ---------------------------------------------
+
+    def _measure(self, args: list, timeout: float = MEASURE_TIMEOUT_MIN_S) -> Optional[Loudness]:
+        """Run one ebur128 pass (``args`` up to the filter) and parse it."""
+        try:
+            result = run_ffmpeg(args + ["-f", "null", "-"], capture_output=True, timeout=timeout)
+        except Exception as e:  # timeout, missing binary...
+            print(f"Loudness measurement failed: {e}")
+            return None
+        if result.returncode != 0:
+            print(f"Loudness measurement failed: {(result.stderr or '')[-300:]}")
+            return None
+        return parse_ebur128_summary(result.stderr)
+
+    def measure_ranges(
+        self,
+        input_file: Path,
+        ranges: List[Tuple[float, float]],
+        rumble: bool = False,
+        declick: str = "off",
+    ) -> Optional[Loudness]:
+        """Loudness of the concatenation of the ``(start, end)`` ``ranges`` of the
+        source *after* the clean-up filters (rumble, declick), as one programme.
+
+        Integrated loudness is measured on the concatenation (never an average of
+        per-track values) in one streaming ffmpeg pass: one seeked input per range,
+        concatenated, so no recording is loaded into Python.  Each range is cut exactly
+        as ``extract_track`` cuts it when album gain is on (a gain counts as processing,
+        so the export always reads a padded window and trims it sample-exactly): same
+        seek, duration and trim samples, with the clean-up filters in between.  Only an
+        unprobeable source falls back to the plain ``-ss``/``-t`` cut, as the export does.
+        (An ``aselect`` over the whole source would keep or drop whole decoder frames and
+        leak audio next to a range's edges; an unpadded ``-ss``/``-t`` cut differs from
+        the export's trimmed window by a sample on some ranges.)"""
+        if not ranges:
+            return None
+        # The strength the export runs for this source (Light above 48 kHz), so the gain is
+        # measured on the same signal; the timeout grows with the measured audio like the export's.
+        _, source_rate = self.probe_info(input_file)
+        declick = effective_declick(declick, source_rate)
+        measured_s = sum(end - start for start, end in ranges)
+        timeout = max(MEASURE_TIMEOUT_MIN_S, extract_timeout_s(measured_s, source_rate))
+        chain = build_export_filters(rumble, declick) or "anull"
+        args = ["-hide_banner", "-nostats"]
+        parts = []
+        for index, (start, end) in enumerate(ranges):
+            window = self.padded_cut(input_file, start, end)
+            if window:
+                seek_s, read_dur, trim_start, trim_end = window
+                args += seek_args(seek_s, read_dur) + ["-i", str(input_file)]
+                range_chain = f"{chain},{trim_filter(trim_start, trim_end)}"
+            else:  # source can't be probed: unpadded, as extract_track falls back too
+                args += ["-ss", str(start), "-t", str(end - start), "-i", str(input_file)]
+                range_chain = chain
+            parts.append(f"[{index}:a]{range_chain}[s{index}]")
+        joined = "".join(f"[s{index}]" for index in range(len(ranges)))
+        graph = (
+            ";".join(parts)
+            + f";{joined}concat=n={len(ranges)}:v=0:a=1,ebur128=peak=true:framelog=quiet"
+        )
+        return self._measure(args + ["-filter_complex", graph], timeout=timeout)
+
+    def measure_file(self, file_path: Path) -> Optional[Loudness]:
+        """Loudness of one finished file."""
+        return self._measure(
+            ["-hide_banner", "-nostats", "-i", str(file_path),
+             "-af", "ebur128=peak=true:framelog=quiet"]
+        )
+
+    def measure_files(self, file_paths: List[Path]) -> Optional[Loudness]:
+        """Loudness of several finished files played back to back (ffmpeg ``concat``).
+
+        All files come from one recording and one export, so they share sample rate and
+        channel layout, which ``concat`` requires."""
+        if not file_paths:
+            return None
+        if len(file_paths) == 1:
+            return self.measure_file(file_paths[0])
+        args = ["-hide_banner", "-nostats"]
+        for path in file_paths:
+            args += ["-i", str(path)]
+        inputs = "".join(f"[{index}:a]" for index in range(len(file_paths)))
+        graph = f"{inputs}concat=n={len(file_paths)}:v=0:a=1,ebur128=peak=true:framelog=quiet"
+        return self._measure(args + ["-filter_complex", graph])
+
     def extract_track(
         self,
         input_file: Path,
@@ -603,6 +773,7 @@ class AudioProcessor:
         verbose: bool = False,
         rumble: bool = False,
         declick: str = "off",
+        gain_db: Optional[float] = None,
         bit_depth: str = "source",
     ) -> bool:
         """
@@ -616,6 +787,7 @@ class AudioProcessor:
             verbose: Print detailed output
             rumble: apply the 15 Hz rumble high-pass
             declick: click/pop removal strength (off|light|medium|strong)
+            gain_db: optional pure gain applied after the filters (album gain)
             bit_depth: "source" (16-bit sources stay 16-bit) or "24"; FLAC/AIFF only
 
         Returns:
@@ -637,6 +809,7 @@ class AudioProcessor:
         parts = split_export_filters(
             rumble,
             declick,
+            gain_db,
             dither_to_16=(depth == 16 and output_format in ("flac", "aiff")),
         )
         # Filtered cuts are read with pre/post-roll and trimmed sample-exactly

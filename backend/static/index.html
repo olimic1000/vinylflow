@@ -525,6 +525,20 @@
                     </div>
                     <div>
                         <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
+                            <input type="checkbox" x-model="config.album_gain" class="w-4 h-4 rounded" style="accent-color: #E5A100;">
+                            Album gain by default
+                        </label>
+                        <p class="text-xs mt-1" style="color: #5E5E5A;">One volume change for every track so the album reaches about -14 LUFS, keeping peaks at about -1 dBTP or below.</p>
+                    </div>
+                    <div>
+                        <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
+                            <input type="checkbox" x-model="config.replaygain" class="w-4 h-4 rounded" style="accent-color: #E5A100;">
+                            Write ReplayGain tags by default
+                        </label>
+                        <p class="text-xs mt-1" style="color: #5E5E5A;">Adds track and album ReplayGain tags so players can match loudness without changing the audio.</p>
+                    </div>
+                    <div>
+                        <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
                             <input type="checkbox" x-model="config.album_description" class="w-4 h-4 rounded" style="accent-color: #E5A100;">
                             Add album description from Wikipedia
                         </label>
@@ -1250,7 +1264,7 @@
                         <!-- Audio processing: each choice is saved as the default straight away (see saveExportDefault) -->
                         <div class="mb-4 p-4 bg-page rounded-lg" data-testid="audio-panel">
                             <h4 class="text-sm font-medium text-secondary">Audio processing</h4>
-                            <p class="mt-1 text-xs" style="color: #5E5E5A;">Optional clean-up. Each choice is remembered as your default; volume is left as recorded.</p>
+                            <p class="mt-1 text-xs" style="color: #5E5E5A;">Optional clean-up and loudness. Each choice is remembered as your default; volume is left as recorded unless Album gain is on.</p>
 
                             <!-- Rumble filter -->
                             <div class="mt-4">
@@ -1275,6 +1289,28 @@
                                     </template>
                                 </div>
                                 <p class="mt-2 text-xs" style="color: #5E5E5A;">Stronger settings catch fainter clicks but take longer to process. Above 48 kHz, Medium and Strong run as Light.</p>
+                            </div>
+
+                            <!-- Album gain -->
+                            <div class="mt-4">
+                                <button type="button" @click="toggleAlbumGain()" :aria-pressed="albumGain"
+                                        class="panel-toggle cursor-pointer px-4 py-2 rounded-lg border-2 transition text-sm font-medium"
+                                        :style="albumGain ? 'background-color: #E5A100; border-color: #E5A100; color: #1A1A1A; font-weight: 600;' : 'border-color: #8A8A86;'"
+                                        :class="!albumGain ? 'hover:bg-card' : ''">
+                                    <span x-text="albumGain ? '✓ Album gain: on' : 'Album gain: off'"></span>
+                                </button>
+                                <p class="mt-2 text-xs" style="color: #5E5E5A;">Applies one volume change to every track so the album reaches about -14 LUFS, keeping peaks at about -1 dBTP or below. Tracks keep their loudness relative to each other.</p>
+                            </div>
+
+                            <!-- ReplayGain tags -->
+                            <div class="mt-4">
+                                <button type="button" @click="toggleReplayGain()" :aria-pressed="replayGain"
+                                        class="panel-toggle cursor-pointer px-4 py-2 rounded-lg border-2 transition text-sm font-medium"
+                                        :style="replayGain ? 'background-color: #E5A100; border-color: #E5A100; color: #1A1A1A; font-weight: 600;' : 'border-color: #8A8A86;'"
+                                        :class="!replayGain ? 'hover:bg-card' : ''">
+                                    <span x-text="replayGain ? '✓ ReplayGain tags: on' : 'ReplayGain tags: off'"></span>
+                                </button>
+                                <p class="mt-2 text-xs" style="color: #5E5E5A;">Adds track and album ReplayGain tags so players can match loudness. Tags only: the audio is not changed.</p>
                             </div>
                         </div>
 

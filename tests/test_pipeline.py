@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 import pytest
 
+from audio_processor import Loudness, format_replaygain_gain, format_replaygain_peak
 from backend.sessions import (
     OutputSpec,
     ProgressEvent,
@@ -38,6 +39,9 @@ class FakeMetadata:
     def __init__(self, release: Optional[FakeRelease] = None) -> None:
         self.release = release
         self.tag_calls: list[tuple[Any, ...]] = []
+        self.replaygain_calls: list[tuple[Any, ...]] = []
+        self.replaygain_error: Optional[Exception] = None
+        self.replaygain_ok = True  # the real write_replaygain returns False when it could not tag
 
     def get_release_by_id(self, release_id: int):
         return self.release
@@ -55,6 +59,12 @@ class FakeMetadata:
     def tag_file(self, file_path, track, release, cover_data, output_format, track_numbering="vinyl"):
         self.tag_calls.append((file_path, track.vinyl_number, output_format))
 
+    def write_replaygain(self, file_path, output_format, track_gain, track_peak, album_gain, album_peak):
+        if self.replaygain_error:
+            raise self.replaygain_error
+        self.replaygain_calls.append((Path(file_path).name, track_gain, track_peak, album_gain, album_peak))
+        return self.replaygain_ok
+
     def create_track_filename(self, track, release, output_format) -> str:
         return f"{track.vinyl_number}-track.{output_format}"
 
@@ -63,6 +73,33 @@ class FakeAudio:
     def __init__(self) -> None:
         self.extract_calls: list[tuple[Path, str]] = []
         self.extract_kwargs: list[dict] = []
+        # Loudness fakes: a value is returned, an Exception instance is raised.  Defaults give
+        # every file the same loudness; ``album`` is what the combined measurement returns.
+        self.range_loudness: Any = Loudness(-20.0, -4.0)
+        self.file_loudness: Any = Loudness(-20.0, -3.0)
+        self.album_loudness: Any = Loudness(-20.0, -10.0)  # peak below the tracks': must not win
+        self.measure_ranges_calls: list[tuple] = []
+        self.measured_files: list[Path] = []
+        self.measured_album_paths: list[list[Path]] = []
+
+    @staticmethod
+    def _answer(value):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def measure_ranges(self, source, ranges, rumble=False, declick="off"):
+        self.measure_ranges_calls.append((source, list(ranges), rumble, declick))
+        return self._answer(self.range_loudness)
+
+    def measure_file(self, path):
+        self.measured_files.append(Path(path))
+        value = self.file_loudness
+        return self._answer(value(path) if callable(value) else value)
+
+    def measure_files(self, paths):
+        self.measured_album_paths.append([Path(path) for path in paths])
+        return self._answer(self.album_loudness)
 
     def extract_track(self, source, track, output, output_format, **kwargs):
         # Touch the file so the rename in pipeline.run succeeds.
@@ -97,7 +134,7 @@ def session(tmp_path: Path) -> Session:
 
 @pytest.fixture
 def spec(tmp_path: Path) -> OutputSpec:
-    return OutputSpec(output_format="flac", output_dir=tmp_path / "out")
+    return OutputSpec(output_format="flac", output_dir=tmp_path / "out", replaygain=False)
 
 
 def test_happy_path(session: Session, spec: OutputSpec):
@@ -138,11 +175,11 @@ def test_happy_path(session: Session, spec: OutputSpec):
 def test_audio_processing_options_reach_every_extraction(session, tmp_path):
     spec = OutputSpec(
         output_format="flac", output_dir=tmp_path / "out",
-        rumble_filter=True, declick="strong", bit_depth="24",
+        rumble_filter=True, declick="strong", bit_depth="24", replaygain=False,
     )
     audio = FakeAudio()
     pipeline.run(session, spec, 99, audio, FakeMetadata(release=FakeRelease(id=99)), lambda event: None)
-    assert audio.extract_kwargs == [{"rumble": True, "declick": "strong", "bit_depth": "24"}] * 2
+    assert audio.extract_kwargs == [{"rumble": True, "declick": "strong", "gain_db": None, "bit_depth": "24"}] * 2
 
 
 def test_skips_cover_download_when_release_has_no_cover(session, spec):
@@ -302,7 +339,7 @@ def run_described(session, spec, metadata):
 
 
 def described_spec(tmp_path: Path) -> OutputSpec:
-    return OutputSpec(output_format="flac", output_dir=tmp_path / "out", album_description=True)
+    return OutputSpec(output_format="flac", output_dir=tmp_path / "out", replaygain=False, album_description=True)
 
 
 def test_description_found_tags_every_file_with_composed_comment(session, tmp_path):
@@ -445,3 +482,105 @@ def test_an_unwritable_output_folder_fails_before_any_description_lookup(tmp_pat
     with pytest.raises(OSError):
         run_described(s, described_spec(tmp_path), DescribingMetadata(FakeRelease(id=99), descriptions))
     assert descriptions.lookups == []
+
+
+# --- album gain and ReplayGain orchestration (fakes; real ffmpeg is in test_pipeline_loudness.py) ---
+
+def messages_of(events):
+    return [event.message for event in events]
+
+
+def run_loudness(session, tmp_path, audio=None, metadata=None, **spec_fields):
+    audio = audio or FakeAudio()
+    metadata = metadata or FakeMetadata(release=FakeRelease(id=99))
+    spec = OutputSpec(output_format="flac", output_dir=tmp_path / "out", **spec_fields)
+    events: list[ProgressEvent] = []
+    pipeline.run(session, spec, 99, audio, metadata, events.append)
+    return audio, metadata, events
+
+
+def test_output_spec_defaults_match_the_request_defaults():
+    spec = OutputSpec(output_format="flac", output_dir=Path("x"))
+    assert spec.replaygain is True and spec.album_gain is False
+
+
+def test_default_replaygain_runs_with_fakes_and_writes_album_tags(session, tmp_path):
+    audio, metadata, events = run_loudness(session, tmp_path)  # replaygain left at its default
+    assert [name for name, *_ in metadata.replaygain_calls] == ["A1-track.flac", "A2-track.flac"]
+    # The album peak is never below any track's own peak, even if the combined pass reports less.
+    assert all(call[4] == format_replaygain_peak(-3.0) for call in metadata.replaygain_calls)
+    assert all(call[3] == format_replaygain_gain(-18.0 - -20.0) for call in metadata.replaygain_calls)
+    assert any("ReplayGain tags written" in m for m in messages_of(events))
+    assert audio.measure_ranges_calls == [], "album gain is off: nothing measured before export"
+
+
+def test_album_gain_measures_the_active_ranges_and_passes_the_gain(session, tmp_path):
+    audio, _, events = run_loudness(session, tmp_path, album_gain=True, replaygain=False, rumble_filter=True, declick="light")
+    assert audio.measure_ranges_calls == [(session.source_audio, [(0.0, 60.0), (60.0, 120.0)], True, "light")]
+    assert [kw["gain_db"] for kw in audio.extract_kwargs] == [3.0, 3.0]  # min(-14 - -20, -1 - -4): the peak ceiling binds
+    assert any(m.startswith("Album gain ") for m in messages_of(events))
+
+
+@pytest.mark.parametrize("failing", ["measure_ranges", "measure_file", "measure_files", "write_replaygain"])
+@pytest.mark.parametrize("failure", ["none", "raises"])
+def test_loudness_failures_never_fail_the_job(session, tmp_path, failing, failure):
+    audio = FakeAudio()
+    metadata = FakeMetadata(release=FakeRelease(id=99))
+    error = RuntimeError("ffmpeg exploded")
+    if failing == "measure_ranges":
+        audio.range_loudness = error if failure == "raises" else None
+    elif failing == "measure_file":
+        audio.file_loudness = error if failure == "raises" else None
+    elif failing == "measure_files":
+        audio.album_loudness = error if failure == "raises" else None
+    elif failure == "none":
+        metadata.replaygain_ok = False
+    else:
+        metadata.replaygain_error = error
+    _, _, events = run_loudness(session, tmp_path, audio, metadata, album_gain=True)
+    assert session.state == SessionState.COMPLETE and events[-1].phase == "complete"
+    warnings = [m for m in messages_of(events) if m.startswith("Warning:")]
+    assert warnings, "the failure must be reported"
+    if failing == "measure_ranges":
+        assert "album gain skipped" in warnings[0] and audio.extract_kwargs[0]["gain_db"] is None
+
+
+def test_missing_track_measurement_is_named_in_the_message(session, tmp_path):
+    audio = FakeAudio()
+    audio.file_loudness = lambda path: None if Path(path).name.startswith("A1") else Loudness(-20.0, -3.0)
+    _, metadata, events = run_loudness(session, tmp_path, audio)
+    message = [m for m in messages_of(events) if "ReplayGain" in m and m.startswith("Warning:")]
+    assert message == ["Warning: ReplayGain track tags missing for 1 of 2 files"]
+    first, second = metadata.replaygain_calls
+    assert first[1] is None and first[3] is not None, "album tags only for the unmeasured file"
+    assert second[1] is not None
+
+
+def test_failed_album_measurement_says_album_tags_were_skipped(session, tmp_path):
+    audio = FakeAudio()
+    audio.album_loudness = None
+    _, metadata, events = run_loudness(session, tmp_path, audio)
+    message = [m for m in messages_of(events) if "ReplayGain" in m and "written" not in m and m.startswith("Warning:")]
+    assert message == ["Warning: ReplayGain album tags skipped (album loudness could not be measured)"]
+    assert all(call[3] is None and call[1] is not None for call in metadata.replaygain_calls)
+    assert not any("tags written" in m for m in messages_of(events))
+
+
+def test_unwritable_tags_are_reported_with_a_count(session, tmp_path):
+    metadata = FakeMetadata(release=FakeRelease(id=99))
+    metadata.replaygain_error = OSError("read-only")
+    _, _, events = run_loudness(session, tmp_path, metadata=metadata)
+    assert "Warning: ReplayGain tags could not be written for 2 of 2 files" in messages_of(events)
+
+
+def test_two_tracks_on_one_position_are_measured_and_tagged_once(session, tmp_path):
+    session.set_mappings({1: "A1", 2: "A1"})  # both cuts land on the same output file
+    audio, metadata, _ = run_loudness(session, tmp_path)
+    assert len(audio.measured_files) == 1
+    assert [len(paths) for paths in audio.measured_album_paths] == [1]
+    assert len(metadata.replaygain_calls) == 1
+
+
+def test_no_replaygain_when_the_spec_turns_it_off(session, tmp_path):
+    audio, metadata, _ = run_loudness(session, tmp_path, replaygain=False)
+    assert audio.measured_files == [] and metadata.replaygain_calls == []

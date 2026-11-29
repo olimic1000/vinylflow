@@ -1057,6 +1057,48 @@ class MetadataHandler:
                 encoding=3, mime="image/jpeg", type=3, desc="Cover", data=tags.cover_data,
             )
 
+    def write_replaygain(
+        self,
+        file_path: Path,
+        output_format: str,
+        track_gain: Optional[str] = None,
+        track_peak: Optional[str] = None,
+        album_gain: Optional[str] = None,
+        album_peak: Optional[str] = None,
+    ) -> bool:
+        """Write ReplayGain 2.0 tags (already-formatted strings; None skips
+        that tag).  FLAC gets Vorbis comments, MP3/AIFF get ID3 TXXX frames.
+        """
+        values = {
+            "REPLAYGAIN_TRACK_GAIN": track_gain,
+            "REPLAYGAIN_TRACK_PEAK": track_peak,
+            "REPLAYGAIN_ALBUM_GAIN": album_gain,
+            "REPLAYGAIN_ALBUM_PEAK": album_peak,
+        }
+        values = {k: v for k, v in values.items() if v is not None}
+        if not values:
+            return False
+        try:
+            if output_format == "flac":
+                audio = FLAC(file_path)
+                for key, value in values.items():
+                    audio[key] = value
+            elif output_format in ("mp3", "aiff"):
+                audio = MP3(file_path, ID3=ID3) if output_format == "mp3" else AIFF(file_path)
+                try:
+                    audio.add_tags()
+                except Exception:
+                    pass  # Tags already exist
+                for key, value in values.items():
+                    audio.tags[f"TXXX:{key}"] = TXXX(encoding=3, desc=key, text=value)
+            else:
+                return False
+            audio.save()
+            return True
+        except Exception as e:
+            print(f"Failed to write ReplayGain tags to {file_path}: {e}")
+            return False
+
     @staticmethod
     def _comment_kwargs(comment: Optional[str]) -> dict:
         """``comment=`` only when set, so the default call to ``_build_tag_set`` stays unchanged

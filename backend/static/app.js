@@ -45,6 +45,10 @@ let exportDefaultSaveChain = Promise.resolve();
 // Where the player volume (0-1) is remembered between sessions
 // The server refuses an imported source that vanished (410) or changed since its import (409)
 const SOURCE_REFUSED_STATUSES = new Set([409, 410]);
+// Settings fields the Export card's Audio processing panel also shows (mirrored by mirrorPanelToConfig).
+const PANEL_CONFIG_FIELDS = ['rumble_filter', 'declick', 'album_gain', 'replaygain'];
+// Export progress messages with this prefix are problems the export survived (a skipped step).
+const PROGRESS_WARNING_PREFIX = 'Warning:';
 const PLAYER_VOLUME_STORAGE_KEY = 'vinylflow.playerVolume.v1';
 const DEFAULT_PLAYER_VOLUME = 1;
 // A dragged region that ends further than this from the requested edge was clamped (seconds)
@@ -379,6 +383,7 @@ function vinylApp() {
         isProcessing: false,
         processingProgress: 0,
         processingMessage: '',
+        _progressWarnings: {},   // fileId -> { runId, seen: Set of warning messages already toasted for that export run }
         successMessage: '',
         currentJobId: null,
         processPollTimer: null,
@@ -391,6 +396,8 @@ function vinylApp() {
         // Audio processing panel. The defaults persist via saveExportDefault and are sent with each export.
         rumbleFilter: false,   // 15 Hz high-pass
         declick: 'off',        // 'off' | 'light' | 'medium' | 'strong'
+        albumGain: false,      // one gain for the whole recording's tracks (about -14 LUFS), off by default
+        replayGain: true,      // ReplayGain 2.0 tags on the exported files (the audio is untouched), on by default
         declickLevels: [
             { id: 'off', label: 'Off' }, { id: 'light', label: 'Light' },
             { id: 'medium', label: 'Medium' }, { id: 'strong', label: 'Strong' }
@@ -412,6 +419,8 @@ function vinylApp() {
             output_dir: '',
             rumble_filter: false,
             declick: 'off',
+            album_gain: false,
+            replaygain: true,
             bit_depth: 'source',    // FLAC/AIFF depth: 'source' (match the recording) or '24'
             hide_support_ask: false,
             album_description: false   // Wikipedia lead paragraph in the Comment tag (off by default)
@@ -557,6 +566,38 @@ function vinylApp() {
         },
 
         /**
+         * A progress message that starts with "Warning:" is replaced by the next step within moments,
+         * so each one is also shown as a sticky warning toast: once per distinct message per export
+         * run (live progress, the job's own `warnings` list on completion or failure, and the polling
+         * fallback all deliver it).  Runs are told apart by the server's `run_id`, so a tab that did
+         * not start a run still toasts when a later run repeats the same text.  The warning belongs to
+         * `fileId`'s job, whether or not that recording is open; when it isn't, the toast names it
+         * (`filename` from the job data covers a file this tab does not list).
+         */
+        surfaceProgressWarning(fileId, message, runId, filename) {
+            if (typeof message !== 'string' || !message.startsWith(PROGRESS_WARNING_PREFIX)) return;
+            let record = this._progressWarnings[fileId];
+            if (!record || record.runId !== (runId || null)) {
+                record = this._progressWarnings[fileId] = { runId: runId || null, seen: new Set() };
+            }
+            if (record.seen.has(message)) return;
+            record.seen.add(message);
+            let text = message.slice(PROGRESS_WARNING_PREFIX.length).trim();
+            if (fileId !== this.currentFileId) {
+                const listed = this.uploadedFiles.find(entry => entry.id === fileId);
+                const name = (listed && listed.filename) || filename;
+                if (name) text = `${name}: ${text}`;
+            }
+            this.notify(text, { type: 'warning' });
+        },
+
+        /** Toast every warning a job (a status reply or a complete / error broadcast) carries. */
+        surfaceJobWarnings(job) {
+            if (!job || !Array.isArray(job.warnings)) return;
+            job.warnings.forEach(message => this.surfaceProgressWarning(job.file_id, message, job.run_id, job.filename));
+        },
+
+        /**
          * Handle WebSocket messages
          */
         handleWebSocketMessage(data) {
@@ -575,6 +616,8 @@ function vinylApp() {
                     break;
 
                 case 'progress':
+                    // A warning counts even when another recording is open meanwhile.
+                    this.surfaceProgressWarning(data.file_id, data.message, data.run_id, data.filename);
                     if (data.file_id === this.currentFileId) {
                         this.processingProgress = data.progress;
                         this.processingMessage = data.message;
@@ -589,6 +632,7 @@ function vinylApp() {
                     break;
 
                 case 'complete':
+                    this.surfaceJobWarnings(data);
                     if (data.file_id === this.currentFileId) {
                         this.stopProcessPolling();
                         this.processingProgress = 1.0;
@@ -610,6 +654,7 @@ function vinylApp() {
                     // another recording can be exporting while this one is being detected, and the
                     // detection code shows its own failure.
                     if (data.recoverable === true) break;
+                    this.surfaceJobWarnings(data);   // an export failure still reports what it skipped before failing
                     if (data.file_id === this.currentFileId) {
                         this.stopProcessPolling();
                         this.isProcessing = false;
@@ -724,6 +769,8 @@ function vinylApp() {
         syncPanelFromConfig(data) {
             this.rumbleFilter = !!data.rumble_filter;
             this.declick = this.normDeclick(data.declick);
+            this.albumGain = !!data.album_gain;
+            this.replayGain = data.replaygain !== false;   // an older server sends nothing: tags stay on
         },
 
         /**
@@ -749,22 +796,29 @@ function vinylApp() {
                 });
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
-                this.mirrorPanelToConfig(data.rumble_filter, data.declick);
+                this.mirrorPanelToConfig(data);
             } catch (error) {
                 console.error('Failed to save export default:', error);
                 // Settings must show (and a later Save must re-send) what the panel shows, not the old default.
-                this.mirrorPanelToConfig(this.rumbleFilter, this.declick);
+                this.mirrorPanelToConfig({
+                    rumble_filter: this.rumbleFilter,
+                    declick: this.declick,
+                    album_gain: this.albumGain,
+                    replaygain: this.replayGain
+                });
                 // The panel keeps what was chosen, so this export still uses it.
                 this.notify("Couldn't save this as your default. This export still uses it.", { type: 'warning' });
             }
         },
 
-        /** Write the panel's two values into `config` and the open Settings snapshot, if any. */
-        mirrorPanelToConfig(rumbleFilter, declick) {
+        /** Write the panel's values into `config` and the open Settings snapshot, if any. */
+        mirrorPanelToConfig(values) {
             for (const target of [this.config, this.settingsSnapshot]) {
                 if (!target) continue;
-                target.rumble_filter = rumbleFilter;
-                target.declick = declick;
+                // A reply without a field (an older server) leaves that value as it is.
+                for (const field of PANEL_CONFIG_FIELDS) {
+                    if (values[field] !== undefined) target[field] = values[field];
+                }
             }
         },
 
@@ -780,6 +834,18 @@ function vinylApp() {
             if (level === this.declick) return;
             this.declick = level;
             this.saveExportDefault({ declick: level });
+        },
+
+        /** Toggle album gain (one gain for all tracks, about -14 LUFS) and remember it as the default */
+        toggleAlbumGain() {
+            this.albumGain = !this.albumGain;
+            this.saveExportDefault({ album_gain: this.albumGain });
+        },
+
+        /** Toggle ReplayGain tags (tags only, the audio is untouched) and remember it as the default */
+        toggleReplayGain() {
+            this.replayGain = !this.replayGain;
+            this.saveExportDefault({ replaygain: this.replayGain });
         },
 
         /**
@@ -1523,6 +1589,7 @@ function vinylApp() {
                 if (!response.ok && response.status !== 404) {
                     throw new Error(`HTTP ${response.status}`);
                 }
+                delete this._progressWarnings[fileId];   // the file is gone for good
                 // The "In queue" marker in the folder list clears now
                 if (entry.file.in_place) this.loadImportList();
             } catch (error) {
@@ -4628,6 +4695,7 @@ function vinylApp() {
                 this.isProcessing = true;
                 this.processingProgress = 0.1;
                 this.processingMessage = 'Starting...';
+                delete this._progressWarnings[this.currentFileId];   // a new job may warn about the same thing again
                 this.lastProgressAt = Date.now();
                 if (file) file.status = 'processing';
 
@@ -4642,7 +4710,9 @@ function vinylApp() {
                         track_boundaries: trackBoundaries,
                         output_format: this.outputFormat,
                         rumble_filter: this.rumbleFilter,
-                        declick: this.declick
+                        declick: this.declick,
+                        album_gain: this.albumGain,
+                        replaygain: this.replayGain
                         // album_description is left out: the server uses the saved setting, so a box
                         // ticked in Settings and then cancelled never turns the lookups on
                     })
@@ -4686,10 +4756,12 @@ function vinylApp() {
                     if (job.status === 'processing') {
                         this.processingProgress = Math.max(this.processingProgress, job.progress || 0.1);
                         this.processingMessage = job.message || 'Processing...';
+                        this.surfaceJobWarnings(job);
                         return;
                     }
 
                     if (job.status === 'complete') {
+                        this.surfaceJobWarnings(job);
                         this.stopProcessPolling();
                         this.processingProgress = 1.0;
                         this.processingMessage = 'Complete!';
@@ -4711,6 +4783,7 @@ function vinylApp() {
                     }
 
                     if (job.status === 'error') {
+                        this.surfaceJobWarnings(job);
                         this.stopProcessPolling();
                         this.isProcessing = false;
                         this.processingMessage = `Error: ${job.error || 'Unknown error'}`;
