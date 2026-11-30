@@ -40,6 +40,12 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
+      - name: Check version.py matches the tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python scripts/check_release_version.py "$TAG"
+
       - name: Build macOS app
         run: |
           pyinstaller --clean -y VinylFlow.spec

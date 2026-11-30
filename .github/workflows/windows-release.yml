@@ -37,6 +37,12 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
+      - name: Check version.py matches the tag
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python scripts/check_release_version.py "$TAG"
+
       - name: Build Windows app
         shell: powershell
         run: |

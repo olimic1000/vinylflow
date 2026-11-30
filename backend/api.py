@@ -35,6 +35,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import import_folder
+import update_check
 from config import TRACK_NUMBERING_SCHEMES, Config
 from audio_processor import (
     AudioProcessor, ENVELOPE_FRAME_S, LEGACY_RESTORE, SUPPORTED_INPUT_EXTENSIONS, OUTPUT_FORMATS,
@@ -147,6 +148,7 @@ audio_processor = AudioProcessor(
     flac_compression=config.default_flac_compression,
 )
 metadata_handler = MetadataHandler(config.discogs_token, config.discogs_user_agent)
+update_checker = update_check.UpdateChecker(asset=update_check.current_install()["asset"])
 
 # Temp directory for uploads.
 # In desktop/bundled mode the launcher sets VINYLFLOW_UPLOAD_DIR to a
@@ -369,6 +371,8 @@ class ConfigUpdate(BaseModel):
     bit_depth: Optional[BitDepthSetting] = None
     hide_support_ask: Optional[bool] = None
     album_description: Optional[bool] = None
+    check_updates: Optional[bool] = None
+    dismissed_update: Optional[str] = None   # a version (update_check.parse_version), else 422
 
 
 class DiscogsSetupRequest(BaseModel):
@@ -1817,12 +1821,18 @@ async def get_config():
         "album_description": config.album_description,
         "import_dir": str(_import_dir()) if _import_dir() else None,  # read-only
         "hide_support_ask": config.hide_support_ask,
+        "check_updates": config.check_updates,
+        "dismissed_update": config.dismissed_update,
     }
 
 
 @app.put("/api/config")
 async def update_config(updates: ConfigUpdate):
     """Update configuration parameters."""
+    if updates.dismissed_update is not None and (
+        len(updates.dismissed_update) > 32 or update_check.parse_version(updates.dismissed_update) is None
+    ):
+        raise HTTPException(status_code=422, detail="dismissed_update must be a version such as 0.2.0-beta17")
     if updates.silence_threshold is not None:
         audio_processor.silence_threshold = updates.silence_threshold
     if updates.min_silence_duration is not None:
@@ -1853,8 +1863,26 @@ async def update_config(updates: ConfigUpdate):
     if updates.album_description is not None:
         config.album_description = updates.album_description
         config.save_album_description(updates.album_description)
+    if updates.check_updates is not None:
+        config.check_updates = updates.check_updates
+        config.save_check_updates(updates.check_updates)
+    if updates.dismissed_update is not None:
+        config.dismissed_update = updates.dismissed_update
+        config.save_dismissed_update(updates.dismissed_update)
 
     return await get_config()
+
+
+@app.get("/api/update-check")
+async def get_update_check():
+    """Is a newer VinylFlow out? ``disabled`` (no request) when the setting is off.
+
+    ``{status: current/available/error/disabled, current, desktop, latest?, release_url?, download_url?}``;
+    the GitHub answer is cached (``update_check.CACHE_TTL_S``), a failure is retried after ``ERROR_RETRY_S``.
+    """
+    if not config.check_updates:
+        return {"status": "disabled", "current": update_checker.current, "desktop": update_checker.asset is not None}
+    return await asyncio.to_thread(update_checker.check)
 
 
 @app.get("/api/status")
