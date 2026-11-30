@@ -117,6 +117,14 @@ class Config:
             json_settings.get("ALBUM_DESCRIPTION", os.getenv("ALBUM_DESCRIPTION")), False
         )
 
+        # New-version banner: one GitHub request at startup (cached), on by default
+        self.check_updates = self._as_bool(
+            json_settings.get("CHECK_UPDATES", os.getenv("CHECK_UPDATES")), True
+        )
+        # The version whose banner the user closed: no banner until a newer one comes out
+        dismissed = json_settings.get("DISMISSED_UPDATE")
+        self.dismissed_update = dismissed if isinstance(dismissed, str) and len(dismissed) <= 32 else None
+
     @staticmethod
     def _as_bool(value, default: bool) -> bool:
         if value is None or value == "":
@@ -256,6 +264,12 @@ class Config:
 
     def save_album_description(self, enabled: bool) -> bool:
         return self._write_settings({'ALBUM_DESCRIPTION': bool(enabled)})
+
+    def save_check_updates(self, enabled: bool) -> bool:
+        return self._write_settings({'CHECK_UPDATES': bool(enabled)})
+
+    def save_dismissed_update(self, version: str) -> bool:
+        return self._write_settings({'DISMISSED_UPDATE': version})
 
     def reload(self):
         """

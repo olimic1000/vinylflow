@@ -531,6 +531,13 @@
                         <!-- #5E5E5A: AA grey (6.2:1 on the card), as on the search cards -->
                         <p class="text-xs mt-1" style="color: #5E5E5A;">Saves the opening paragraph of the album's Wikipedia article in the Comment tag, followed by "Digitized from vinyl". It describes the album, not your pressing. Looks the album up by its Discogs number on Wikidata and Wikipedia.</p>
                     </div>
+                    <div>
+                        <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
+                            <input type="checkbox" x-model="config.check_updates" class="w-4 h-4 rounded" style="accent-color: #E5A100;">
+                            Tell me when a new version is out
+                        </label>
+                        <p class="text-xs mt-1" style="color: #5E5E5A;">Asks GitHub for the latest VinylFlow release when the app starts. Nothing about you or your music is sent.<span x-show="updateInfo?.current" x-text="` You have VinylFlow ${updateInfo?.current}.`"></span></p>
+                    </div>
 
                     <!-- Discogs Token Section -->
                     <div class="border-t pt-4 mt-4" style="border-color: #8A8A86;">
@@ -606,6 +613,18 @@
 
         <!-- Main Container - Upload, Queue & File Info -->
         <div class="max-w-7xl mx-auto px-4 py-4 sm:px-6 lg:px-8">
+            <!-- New version banner (loadUpdateCheck): "Dismiss" hides it until a newer version than this one -->
+            <div x-show="showUpdateBanner" x-cloak role="status" data-testid="update-banner" class="mb-4 p-3 rounded-lg flex flex-wrap items-center gap-3" style="background-color: rgba(229, 161, 0, 0.15); border: 1px solid #E5A100;">
+                <p class="text-sm text-primary flex-1" style="min-width: 12rem;">
+                    <span class="font-semibold" x-text="`VinylFlow ${updateInfo?.latest} is available.`"></span>
+                    <span x-text="`You have ${updateInfo?.current}.`"></span>
+                </p>
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <a :href="updateInfo?.download_url" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 btn-primary rounded-lg text-sm font-semibold" x-text="updateInfo?.desktop ? 'Download' : 'How to update'"></a>
+                    <a :href="updateInfo?.release_url" target="_blank" rel="noopener noreferrer" class="text-sm underline hover:no-underline" style="color: #8A5F00;">What's new</a>
+                    <button type="button" @click="dismissUpdate()" class="text-muted text-sm hover:underline" title="Hide until a newer version comes out">Dismiss</button>
+                </div>
+            </div>
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <!-- Upload Zone (half width) -->
                 <div class="bg-card rounded-lg shadow p-4">

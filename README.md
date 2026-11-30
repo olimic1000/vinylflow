@@ -305,6 +305,23 @@ DEFAULT_FLAC_COMPRESSION=8
 
 ---
 
+## Updating
+
+VinylFlow tells you when a new version is out: a banner at the top of the page links to the download and to what's new. It asks GitHub for the latest release once when the app starts. Nothing about you or your music is sent. Turn it off in Settings (⚙️) → "Tell me when a new version is out", or set `CHECK_UPDATES=false`. "Dismiss" hides the banner until the next version after that one.
+
+Your settings, Discogs token and exported files are kept when you update.
+
+- **Desktop app:** download the new version from [vinylflow.app/install](https://vinylflow.app/install), quit VinylFlow, and replace the old app with the new one (on a Mac, drag it to Applications and choose Replace). Settings live outside the app, so nothing is lost.
+- **Docker, cloned with Git:** in the `vinylflow` folder run
+  ```bash
+  git pull
+  docker compose up -d --build
+  ```
+- **Docker, downloaded as a ZIP:** download and unzip the new ZIP, copy your `.env` file and the `config` and `output` folders from the old folder into the new one, then run `docker compose up -d --build` in the new folder.
+- **Python (no Docker):** `git pull`, then `pip install -r requirements.txt` and start VinylFlow again.
+
+---
+
 ## Managing Docker
 
 ```bash
