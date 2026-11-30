@@ -2,4 +2,4 @@
 to build a tag that does not match (see .github/workflows/*-release.yml), and the update banner
 compares this against GitHub's latest release."""
 
-__version__ = "0.2.0-beta16"
+__version__ = "0.2.0-beta17"
