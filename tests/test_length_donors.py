@@ -150,6 +150,7 @@ def test_basic_donor_skips_self_and_formats_result():
             "matched": 3,
             "missing": 3,
             "lengths": {"0": "3:00", "1": "4:00", "2": "5:00"},
+            "positions": {"0": "A1", "1": "A2", "2": "A3"},
             "compared": 0,
             "disagree": 0,
             "compared_indexes": [],
@@ -549,6 +550,26 @@ def test_disagreement_is_reported_per_track_index_for_side_scoped_recounts():
     (donor,) = make(c).find_length_donor_report(1)["donors"]
     assert (donor["compared"], donor["disagree"]) == (2, 1)
     assert donor["compared_indexes"] == [0, 2] and donor["disagree_indexes"] == [2]
+
+
+def test_donor_reports_the_discogs_position_of_every_track_it_fills():
+    # The client maps lengths by position: its tracklist may have been split, so the server's
+    # track indexes alone would put a length on the wrong track.
+    c = scenario([ver(2)], {2: raw_release(2, [("One", "3:00"), ("Two", ""), ("Three", "5:00")])})
+    (donor,) = make(c).find_length_donor_report(1)["donors"]
+    assert donor["lengths"] == {"0": "3:00", "2": "5:00"}
+    assert donor["positions"] == {"0": "A1", "2": "A3"}
+
+
+def test_positions_cover_the_compared_and_disagreeing_tracks_too():
+    # The client places every index list by Discogs position, so `positions` must name tracks
+    # that are compared but not filled
+    own = [("One", "3:00"), ("Two", ""), ("Three", "9:00")]
+    c = partial_scenario({2: [("One", "3:00"), ("Two", "4:00"), ("Three", "5:00")]}, own)
+    (donor,) = make(c).find_length_donor_report(1)["donors"]
+    assert donor["lengths"] == {"1": "4:00"}
+    assert donor["positions"] == {"0": "A1", "1": "A2", "2": "A3"}
+    assert set(donor["positions"]) >= {str(i) for i in donor["compared_indexes"] + donor["disagree_indexes"]}
 
 
 def test_checked_excludes_failed_fetches():

@@ -250,7 +250,8 @@ def test_tag_file_threads_comment_to_every_format(monkeypatch):
     handler = make_handler()
     seen = []
 
-    def spy(track, release, cover_data, track_numbering="vinyl", comment=None):
+    def spy(track, release, cover_data, track_numbering="vinyl", split_works=None,
+            prefix_part_titles=True, comment=None):
         seen.append(comment)
         return None  # tag-write failure ends each tagger before touching a file
 

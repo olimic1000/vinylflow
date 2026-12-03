@@ -237,6 +237,12 @@
         /* Audio processing panel: a dark focus ring (>= 3:1 on the card and on the amber selected segment) */
         .panel-toggle:focus-visible { outline: 2px solid #1E1E1E; outline-offset: 2px; }
         .panel-segment:focus-visible { outline: 3px solid #1E1E1E; outline-offset: -3px; }
+        /* Buttons in the inline track form, which sits on the page background (#F0EFEB, the same as .track-btn):
+           a 1px #6B6B67 border (4.5:1 on it) keeps them visible, and they share the focus ring. */
+        .track-form-btn { padding: 0.375rem 0.75rem; border-radius: 0.5rem; font-size: 0.875rem; border: 1px solid #6B6B67; }
+        .track-form-btn.btn-danger { color: #FFFFFF; }
+        .track-form-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .track-form-btn:focus-visible { outline: 2px solid #1E1E1E; outline-offset: 2px; }
         .track-btn:focus-visible, .track-field:focus-visible, .play-btn:focus-visible {
             outline: 2px solid #1E1E1E;
             outline-offset: 2px;
@@ -993,6 +999,35 @@
                     </div>
                 </div>
 
+                <!-- Index tracks (suites / classical works): keep as one track or split into parts -->
+                <div x-show="indexTracks.length > 0" x-cloak class="mt-4 space-y-2" data-testid="index-tracks">
+                    <template x-for="entry in indexTracks" :key="entry.umbrella.position + entry.umbrella.title">
+                        <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-page rounded-lg">
+                            <div class="text-sm min-w-0">
+                                <span aria-hidden="true">🎼</span>
+                                <span class="ml-1 text-xs text-secondary" x-text="entry.range"></span>
+                                <span class="ml-2 font-medium text-primary" x-text="entry.title"></span>
+                                <span class="ml-2 text-xs text-secondary" x-text="`${entry.umbrella.parts.length} parts`"></span>
+                            </div>
+                            <button type="button" @click="setIndexUnfolded(entry, !entry.unfolded)" :disabled="analyzing || currentFileExporting"
+                                    :aria-label="entry.unfolded ? `Keep ${entry.title} as one track` : `Split ${entry.title} into parts`"
+                                    class="px-3 py-1.5 rounded-lg border-2 text-sm hover:bg-card focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-[#1E1E1E]"
+                                    style="border-color: #8A5F00; color: #3D3D3D;"
+                                    :class="{'opacity-60 cursor-not-allowed': analyzing || currentFileExporting}"
+                                    x-text="entry.unfolded ? 'Keep as one track' : 'Split into parts'"></button>
+                        </div>
+                    </template>
+                    <div x-show="indexTracks.some(entry => entry.unfolded)" x-cloak class="px-4 py-2 bg-page rounded-lg">
+                        <label for="prefix-part-titles" class="flex items-center gap-2 text-sm text-secondary"
+                               :class="currentFileExporting ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'">
+                            <input id="prefix-part-titles" type="checkbox" x-model="prefixPartTitles" @change="rememberSplits()" :disabled="currentFileExporting"
+                                   class="w-4 h-4 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-[#1E1E1E]" style="accent-color: #8A5F00;">
+                            Prefix part titles with the work title
+                        </label>
+                        <p class="mt-1 ml-6 text-xs text-secondary" x-show="partPrefixExample" x-text="`e.g. ${partPrefixExample}`"></p>
+                    </div>
+                </div>
+
                 <!-- Borrow track lengths from other pressings of the same master -->
                 <div id="borrow-lengths" x-show="showBorrowLengths" x-cloak class="mt-4 p-4 bg-page rounded-lg">
                     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1195,13 +1230,19 @@
                                         <div class="track-swatch" :class="{ 'opacity-50': track.ignored }" :style="`background-color: ${trackSwatchColor(track, idx)}`"></div>
                                         <div class="font-medium text-primary" :class="{ 'line-through': track.ignored, 'opacity-50': track.ignored }" x-text="track.number"></div>
                                         <div :class="{ 'opacity-50': track.ignored }">
-                                            <select x-show="selectedRelease" @change="setMapping(idx, $event.target.value)" :disabled="analyzing || currentFileExporting"
-                                                    :title="mappedTrack(idx) ? trackOptionLabel(mappedTrack(idx)) : ''" aria-label="Discogs track for this track"
-                                                    class="track-field w-full min-w-0 px-2 py-1.5 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;">
-                                                <template x-for="(dt, dtIdx) in (selectedRelease?.tracks || [])" :key="dtIdx">
-                                                    <option :value="dtIdx" :selected="dtIdx === Number(customMapping[idx])" x-text="trackOptionLabel(dt)"></option>
-                                                </template>
-                                            </select>
+                                            <div x-show="selectedRelease" class="flex items-center gap-1">
+                                                <select :id="`map-select-${idx}`" @change="onMappingSelect(idx, $event.target)" :disabled="analyzing || currentFileExporting"
+                                                        :title="mappedTrack(idx) ? trackOptionLabel(mappedTrack(idx)) : ''" aria-label="Discogs track for this track"
+                                                        class="track-field w-full min-w-0 px-2 py-1.5 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;">
+                                                    <template x-for="(dt, dtIdx) in (selectedRelease?.tracks || [])" :key="dtIdx">
+                                                        <option :value="dtIdx" :selected="dtIdx === Number(customMapping[idx])" x-text="trackOptionLabel(dt)"></option>
+                                                    </template>
+                                                    <option value="custom">➕ Custom track…</option>
+                                                </select>
+                                                <button type="button" :id="`rename-track-${idx}`" @click="openTrackForm(idx, 'edit')" :disabled="currentFileExporting || analyzing || !mappedTrack(idx)"
+                                                        class="track-btn shrink-0" :aria-expanded="trackFormShown(idx) && trackForm.mode === 'edit'"
+                                                        data-testid="rename-track" title="Rename this track (or remove a custom one)" aria-label="Rename this track">✏️</button>
+                                            </div>
                                             <span x-show="!selectedRelease" class="text-secondary">—</span>
                                         </div>
                                         <div class="text-secondary" :class="{ 'opacity-50': track.ignored }"><span x-text="formatTime(track.start)"></span> – <span x-text="formatTime(track.end)"></span></div>
@@ -1238,6 +1279,44 @@
                                             <input type="number" step="0.1" :value="track.end" :disabled="currentFileExporting" @change="updateTrackEnd(idx, $event.target.value, $event.target)" class="track-field w-full px-3 py-2 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;">
                                         </div>
                                     </div>
+                                    <form x-show="trackFormShown(idx)" x-cloak @submit.prevent="submitTrackForm()" @keydown.escape="closeTrackForm()"
+                                          class="mt-2 p-3 bg-page rounded-lg" style="max-width: 640px;" data-testid="track-form">
+                                        <template x-if="trackFormShown(idx)">
+                                            <div>
+                                                <p class="text-xs text-secondary mb-2" x-text="trackForm.mode === 'add'
+                                                    ? 'Add a track that is not on this Discogs release. It is tagged and numbered with the others; no cut moves.'
+                                                    : 'Change the title this track is tagged and named with. Cuts do not move.'"></p>
+                                                <p x-show="trackForm.sharedWith?.length" x-cloak class="text-xs text-secondary mb-2" x-text="sharedTrackNote()" data-testid="track-form-shared-note"></p>
+                                                <div class="grid gap-3" style="grid-template-columns: 7rem 1fr;">
+                                                    <div>
+                                                        <label class="block text-xs font-medium text-secondary mb-1" :for="`tf-pos-${idx}`">Position</label>
+                                                        <input :id="`tf-pos-${idx}`" type="text" x-model="trackForm.position" :disabled="trackFormPositionLocked()" maxlength="12" autocomplete="off"
+                                                               :aria-invalid="trackForm.error ? 'true' : null" :aria-describedby="trackForm.error ? `tf-error-${idx}` : null"
+                                                               class="w-full px-3 py-2 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;" data-testid="track-form-position">
+                                                    </div>
+                                                    <div>
+                                                        <label class="block text-xs font-medium text-secondary mb-1" :for="`tf-title-${idx}`">Title</label>
+                                                        <input :id="`tf-title-${idx}`" type="text" x-model="trackForm.title" maxlength="200" autocomplete="off"
+                                                               :aria-invalid="trackForm.error ? 'true' : null" :aria-describedby="trackForm.error ? `tf-error-${idx}` : null"
+                                                               class="w-full px-3 py-2 border focus-primary rounded-md text-sm" style="border-color: #8A8A86;" data-testid="track-form-title">
+                                                    </div>
+                                                </div>
+                                                <p x-show="trackForm.error" x-cloak role="alert" :id="`tf-error-${idx}`" class="mt-2 text-sm" style="color: #B3261E;" x-text="trackForm.error" data-testid="track-form-error"></p>
+                                                <div class="mt-3 flex flex-wrap gap-2">
+                                                    <button type="submit" :disabled="analyzing || currentFileExporting" class="px-3 py-1.5 btn-primary rounded-lg text-sm font-semibold" x-text="trackForm.mode === 'add' ? 'Add' : 'Save'"></button>
+                                                    <button type="button" x-show="trackForm.mode === 'edit' && trackForm.sharedWith?.length" @click="renameAllSharedTracks()" :disabled="analyzing || currentFileExporting"
+                                                            class="track-form-btn track-btn"
+                                                            x-text="`Rename all ${trackForm.sharedWith.length + 1}`" data-testid="rename-all-shared"></button>
+                                                    <button type="button" @click="closeTrackForm()" class="track-form-btn track-btn">Cancel</button>
+                                                    <button type="button" x-show="trackForm.mode === 'edit' && mappedTrack(idx)?.renamed" @click="resetTrackTitle()" :disabled="analyzing || currentFileExporting"
+                                                            class="track-form-btn track-btn"
+                                                            x-text="`Reset to “${mappedTrack(idx)?.originalTitle}”`"></button>
+                                                    <button type="button" x-show="trackForm.mode === 'edit' && mappedTrack(idx)?.custom" @click="removeFormTrack()" :disabled="analyzing || currentFileExporting"
+                                                            class="track-form-btn btn-danger">Remove custom track</button>
+                                                </div>
+                                            </div>
+                                        </template>
+                                    </form>
                                 </div>
                             </template>
                         </div>

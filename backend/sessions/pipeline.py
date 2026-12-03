@@ -32,7 +32,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from audio_processor import OUTPUT_FORMATS, AudioProcessor, Track
 from album_description import STATUS_ERROR, STATUS_FOUND, compose_comment
-from metadata_handler import MetadataHandler
+from metadata_handler import MetadataHandler, with_custom_tracks
 
 from .events import OutputSpec, ProcessingRun, ProgressEvent
 from .session import Session, SessionState
@@ -72,6 +72,10 @@ def run(
         release = metadata_handler.get_release_by_id(release_id)
         if not release:
             raise RuntimeError("Failed to fetch Discogs release")
+        # A per-job copy (the cached release is shared, never mutated); it keeps the release's id
+        # and master id, which the album-description lookup below uses.
+        if spec.custom_tracks:
+            release = with_custom_tracks(release, spec.custom_tracks, spec.split_works)
 
         session.link_release(release)
         session.mark_processing(run_record)
@@ -80,12 +84,19 @@ def run(
 
         album_folder = Path(spec.output_dir) / metadata_handler.create_album_folder_name(release)
         ext = OUTPUT_FORMATS[spec.output_format]["extension"]
+        # The index tracks the user split: the client says so, the job's own positions cannot
+        # (a side exported alone still numbers after a split work on the other side).
+        split_works = list(spec.split_works)
         # Every (temp, final) path this export writes, decided before anything is written: none
-        # may be the source, e.g. an earlier export picked again to re-split it.
+        # may be the source, e.g. an earlier export picked again to re-split it. The loop uses
+        # these exact paths.
         targets = [
             (
                 album_folder / f"temp_{track.vinyl_number}{ext}",
-                album_folder / metadata_handler.create_track_filename(track, release, spec.output_format),
+                album_folder / metadata_handler.create_track_filename(
+                    track, release, spec.output_format, split_works,
+                    prefix_part_titles=spec.prefix_part_titles,
+                ),
             )
             for track in tracks
         ]
@@ -153,6 +164,8 @@ def run(
             metadata_handler.tag_file(
                 temp_output, track, release, cover_data, spec.output_format,
                 track_numbering=spec.track_numbering,
+                split_works=split_works,
+                prefix_part_titles=spec.prefix_part_titles,
                 **tag_extras,
             )
 
