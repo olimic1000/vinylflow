@@ -29,6 +29,8 @@ vinylflow/
 │       ├── index.html      # Single-page UI (Alpine.js)
 │       ├── app.js          # Main frontend logic (~1000+ lines)
 │       └── fonts/          # Mirano Extended font family
+├── tests/                  # pytest (backend) + frontend/ (Node logic tests)
+│   └── e2e/browser/        # Optional real-browser checks: headless Firefox vs the offline backend (see its README)
 ├── rthooks/
 │   └── rthook_vinylflow.py # PyInstaller runtime hook (runs before app code)
 ├── .github/workflows/
@@ -190,6 +192,7 @@ These rules are **critical** — violating them breaks the bundled app silently.
 - **New-version banner:** `init()` calls `loadUpdateCheck` without awaiting it (and `saveConfig` again; `_updateCheckSeq` drops an older reply); `showUpdateBanner` = status `available` and `latest !== config.dismissed_update`. "Dismiss" (`dismissUpdate`) saves only `dismissed_update` in settings.json, not web storage (the desktop window starts with empty storage every launch), and updates `settingsSnapshot` so Settings' Cancel does not bring it back (`tests/frontend/update_banner.test.js`).
 - **Space (Play/Pause):** `init()` can run twice (Alpine and `x-init="init()"`), so `bindGlobalListeners` binds the document listeners once (module flag `globalListenersBound`). Text fields, number fields, textareas, `<summary>` and contenteditable always keep Space; a range input never owns it. A BUTTON, checkbox, radio input or SELECT (`SPACE_POINTER_RELEASABLE_INPUT_TYPES`, `pointerReleasable`) keeps Space only when keyboard-focused: the focus origin comes from capture-phase pointerdown/pointerup/pointercancel/focusin (`_pointerFocus`), because Chromium, Firefox and WebView2 also focus a mouse-clicked control and Space would press it again. A pointer-focused one is claimed (no modifier: keydown prevented, keyup cancelled, playback toggled; with Ctrl/Alt/Meta only the keyup is cancelled), except that a checkbox, radio or select keeps its Space while Settings, setup or a right-click menu is open, or while there is nothing to play (no waveform yet, or the plain fallback player) (`playerOutOfReach`) (`tests/frontend/space_pointer_controls.test.js`, `space_key.test.js`).
 - **Add Files card:** header row `flex flex-wrap` with the title and the source tabs ("Import from folder" shown when an import dir is configured or the desktop dialog exists, default tab when enabled; "Upload"). The Upload tab keeps the progress bar and notice. **Import retries:** every stable folder row stays selectable and the server reuses an existing session; "In queue" and "Complete" (from the queue entry's `completed` status or the listing's `imported_status`) are distinct labels. The list refreshes after an import, after a queue removal is committed and after an export completes.
+- **Real-browser checks** (`tests/e2e/browser/`, not in CI): for what the Node logic tests can't see (layout, WaveSurfer, Alpine rendering), a script runs the real app in headless Firefox against the backend in a `--network none` container with Discogs faked (`server.py`), calling the app's own methods, and exits non-zero when an expectation fails. Copy a script for a new flow; its README has the commands.
 
 ### macOS Context Menu Fix (critical)
 WKWebView intercepts right-click before JavaScript sees it. Fix applied in `init()`:
