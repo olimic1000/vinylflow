@@ -66,6 +66,8 @@ audio_processor.py  metadata_handler.py  config.py    Discogs API
 (ffmpeg subprocess) (Mutagen + Pillow)  (settings)   (discogs-client)
 ```
 
+Every Discogs request (search, release fetches, the length-donor lookup, the `/api/status` and token checks) has a timeout: `metadata_handler.make_discogs_client` swaps discogs_client 2.3.0's private `_fetcher` for `TimeoutRequestsFetcher` (10 s connect, 30 s read per socket read; no `_fetcher` -> warning, no timeout; re-check on a library upgrade). A connection failure or timeout on a donor candidate ends the whole length-donor lookup at once (502, not cached); other per-candidate errors skip the candidate.
+
 **User flow (Discogs first):**
 1. Selecting a file (`selectFile`) starts a Discogs search from the cleaned filename without blocking the UI (skipped when no token is configured; "Skip Discogs" still works). The search card sits above the waveform and is hidden once a release is picked.
 2. `POST /api/search` returns basic cards only (`MetadataHandler.search_basic`: one request, reads each hit's `.data`, never lazy-fetches a release; `tracks: null`). The UI then loads tracklists from `GET /api/release/{id}` two at a time (`loadAllReleaseDetails`); a card click on an unloaded card waits for its load (`chooseResult`, retry on failure). Only a release whose tracklist loaded can be selected.
