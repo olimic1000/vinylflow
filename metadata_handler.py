@@ -7,6 +7,7 @@ Manages release searches, track mapping, and file tagging for FLAC, MP3, and AIF
 
 import re
 import copy
+import logging
 import threading
 import time
 from collections import OrderedDict
@@ -42,6 +43,50 @@ from release_credits import (
     parse_credits,
     performer_text,
 )
+
+logger = logging.getLogger(__name__)
+
+# requests' ``timeout=(connect, read)``.  The read timeout applies per socket read, so a slow reply
+# that keeps making progress is never cut; only a stalled connection is.
+DISCOGS_CONNECT_TIMEOUT_S = 10
+DISCOGS_READ_TIMEOUT_S = 30
+
+
+class TimeoutRequestsFetcher(discogs_client.fetchers.Fetcher):
+    """discogs_client fetcher that gives every request a timeout.
+
+    discogs_client 2.3.0 calls ``requests.request`` without one, so a stalled Discogs connection would
+    hang the worker thread forever (search, release fetch, lazy attribute fetches, donor lookups).
+    The library has no timeout option, so ``make_discogs_client`` swaps this in for the client's
+    private ``_fetcher``.  Re-check both on a discogs_client upgrade.  A timeout raises
+    ``requests.exceptions.Timeout``, handled like any other connection failure.
+    """
+
+    def __init__(self, user_token=None):
+        self.user_token = user_token
+
+    def fetch(self, client, method, url, data=None, headers=None, json=True):
+        # Same request as the library: its Client uses the token fetcher whenever user_token is not
+        # None (so "" is sent as ?token=), else the plain one; plus the timeout.
+        params = {"token": self.user_token} if self.user_token is not None else None
+        resp = requests.request(
+            method, url, params=params, data=data, headers=headers,
+            timeout=(DISCOGS_CONNECT_TIMEOUT_S, DISCOGS_READ_TIMEOUT_S),
+        )
+        return resp.content, resp.status_code
+
+
+def make_discogs_client(user_agent: str, user_token: str):
+    """A ``discogs_client.Client`` whose requests time out (see ``TimeoutRequestsFetcher``).
+
+    If the library no longer has the ``_fetcher`` attribute, warn and return the client unchanged.
+    """
+    client = discogs_client.Client(user_agent, user_token=user_token)
+    if not hasattr(client, "_fetcher"):
+        logger.warning("discogs_client has no _fetcher attribute: Discogs requests run without a timeout")
+        return client
+    client._fetcher = TimeoutRequestsFetcher(user_token)
+    return client
 
 
 @dataclass(frozen=True)
@@ -326,7 +371,7 @@ class MetadataHandler:
         """
         self.discogs_token = discogs_token
         self.discogs_user_agent = user_agent
-        self.client = discogs_client.Client(user_agent, user_token=discogs_token)
+        self.client = make_discogs_client(user_agent, discogs_token)
         self.last_request_time = 0
         self.min_request_interval = 1.0  # Rate limiting: max 1 req/sec
         self._rate_limit_lock = threading.Lock()
@@ -358,7 +403,7 @@ class MetadataHandler:
         """
         self.discogs_token = discogs_token
         self.discogs_user_agent = user_agent
-        self.client = discogs_client.Client(user_agent, user_token=discogs_token)
+        self.client = make_discogs_client(user_agent, discogs_token)
         self.last_request_time = 0
         with self._release_cache_lock:
             self._release_cache.clear()
@@ -669,7 +714,15 @@ class MetadataHandler:
                 if fetches >= max_fetches:
                     continue
                 fetches += 1
-            donor = self.get_release_by_id(vid)
+            try:
+                donor = self._load_release(vid)
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                # Discogs is unreachable or stalled: the other candidates would each wait out the
+                # timeout too, so end the lookup (a 502, nothing cached) instead of skipping this one.
+                raise
+            except Exception as e:  # same per-candidate handling as get_release_by_id
+                print(f"Failed to fetch release {vid}: {e}")
+                donor = None
             if not is_cached:
                 notify(fetches, len(donors))
             if donor is None:
