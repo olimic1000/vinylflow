@@ -351,6 +351,11 @@ function vinylApp() {
         // Borrow lengths from other pressings: the lookup for one release; `_donorSeq` drops stale replies
         donors: { releaseId: null, status: 'idle', checked: 0, versions: null, budget: DONOR_FETCH_BUDGET, list: [], error: '' },
         _donorSeq: 0,
+        // Split works by release id ({positions: umbrella positions, prefix: prefix choice, fileId: the recording that set it}): a second
+        // recording of the same album starts split.  App memory only, never stored; updated by split /
+        // merge, the prefix checkbox, their Undo and snapshot restores.
+        _splitMemory: {},
+        prefixPartTitles: true,   // title split index-track parts "Work: Part" in tags, file names and the UI
         _borrowCount: 0,          // Numbers each applied borrow, so its Undo can tell whether its copy is still selected
         _pendingPickId: null,     // Card clicked while its tracklist loads; a later pick clears it
         _releaseIdCall: 0,        // Bumped per "exact pressing" lookup; only the latest resets releaseIdLoading
@@ -1337,6 +1342,7 @@ function vinylApp() {
             return {
                 detectedTracks: this.detectedTracks.map(track => ({ ...track })),
                 selectedRelease: this.selectedRelease,
+                prefixPartTitles: this.prefixPartTitles,
                 trackCountMismatch: this.trackCountMismatch,
                 trackMappingReversed: this.trackMappingReversed,
                 customMapping: [...this.customMapping],
@@ -1352,7 +1358,10 @@ function vinylApp() {
         /** Put a snapshotEdits() copy back and redraw the waveform regions */
         restoreEdits(snapshot) {
             this.detectedTracks = snapshot.detectedTracks.map(track => ({ ...track }));
+            // The prefix choice belongs to a release: a later choice on the same one is not undone
+            if (snapshot.selectedRelease?.id !== this.selectedRelease?.id) this.prefixPartTitles = snapshot.prefixPartTitles !== false;
             this.selectedRelease = snapshot.selectedRelease;
+            if (snapshot.selectedRelease) this.rememberSplits();   // the restored release's split state is the current one
             this.resetDonors();   // the list was fetched for another release (or another copy of it)
             if (snapshot.selectedRelease) this._pendingPickId = null;   // a card still loading must not replace it
             // The preview is keyed by release id: load it for a different release the Undo put back
@@ -1377,6 +1386,7 @@ function vinylApp() {
         clearEditState() {
             this.detectedTracks = [];
             this.selectedRelease = null;
+            this.prefixPartTitles = true;
             this.resetDonors();
             this.trackCountMismatch = false;
             this.trackMappingReversed = false;
@@ -1971,13 +1981,54 @@ function vinylApp() {
                 this.notify('Wait for track detection to finish before picking a release.', { type: 'warning', timeout: 5000 });
                 return;
             }
-            this.selectedRelease = release;
+            const fromOtherRecording = this._splitMemory[release.id]?.fileId !== this.currentFileId;
+            const resplit = this.withRememberedSplits(release);
+            this.selectedRelease = resplit;
+            const installed = this.selectedRelease;   // as read back (Alpine's proxy), for the Undo's identity check
+            // A per-release choice: the one remembered with the split, else the prefix on
+            this.prefixPartTitles = resplit !== release ? this._splitMemory[release.id].prefix !== false : true;
             this.resetDonors();
             this.loadAlbumDescription();
-            this.applySideSuggestion(release);
+            this.applySideSuggestion(installed);   // from the split tracks: the sides' lengths are the parts'
 
             this.resetMappingToTargets();
             this.afterTargetsChanged();
+            if (resplit !== release) this.announceRememberedSplits(installed, fromOtherRecording);
+        },
+
+        /**
+         * Say that the pick came up split like before, with an Undo that keeps every auto-split work
+         * whole: one edit and one re-detection, not one per work (the first re-detection would mark
+         * the recording as analyzing and refuse the rest).
+         */
+        announceRememberedSplits(installed, fromOtherRecording) {
+            const titles = this.indexTracks.filter(entry => entry.unfolded).map(entry => entry.title);
+            const fileId = this.currentFileId;
+            const origin = fromOtherRecording ? 'as on your other recording' : 'as before';
+            this.notifyUndo(`Split ${titles.join(', ')} into parts, ${origin}.`, () => {
+                if (this.currentFileId !== fileId || this.selectedRelease !== installed) {
+                    this.notify('The release has changed since; this Undo no longer applies.', { type: 'warning', timeout: 6000 });
+                    return;
+                }
+                if (this.analyzing || this.currentFileExporting) return;
+                this.mergeAllIndexTracks();
+            }, { fileId, type: 'info' });
+        },
+
+        /** Keep every split work of the selected release as one track, in a single copy-on-write edit. */
+        mergeAllIndexTracks() {
+            const release = this.selectedRelease;
+            const entries = this.indexTracks.filter(entry => entry.unfolded);
+            if (!release || !entries.length) return;
+            const allSides = this.selectedSides.length === this.sideChips.length;
+            const edited = { ...release, tracks: JSON.parse(JSON.stringify(release.tracks)) };
+            // Last work first, so the earlier entries' indexes stay valid
+            for (const entry of entries.slice().reverse()) {
+                edited.tracks.splice(entry.index, entry.count, JSON.parse(JSON.stringify(entry.umbrella)));
+            }
+            this.selectedRelease = edited;
+            this.rememberSplits();
+            this.afterIndexChange(release.id, allSides);
         },
 
         /** Pick the sides this recording most likely holds (by its length) for `release` and select them */
@@ -2487,30 +2538,77 @@ function vinylApp() {
                 .filter(track => this.parseTrackDuration(track.duration) === null)
                 .map(track => track.releaseIdx));
             const chosenIndexes = new Set(this.targetTracks.map(track => track.releaseIdx));
-            // Tracks (server indexes) of the chosen sides only; without the lists, the server's totals
-            const countChosen = (indexes, total) => Array.isArray(indexes)
-                ? indexes.filter(index => chosenIndexes.has(Number(index))).length
-                : total;
             return this.donors.list
                 .map((donor, order) => {
-                    const matched = Object.entries(donor.lengths || {}).filter(([key, length]) =>
-                        missingIndexes.has(Number(key)) && this.parseTrackDuration(length) !== null).length;
+                    const matched = this.donorFills(donor).filter(fill => missingIndexes.has(fill.index)).length;
                     return {
                         donor: {
                             ...donor, matched, missing: missingIndexes.size,
-                            compared: countChosen(donor.compared_indexes, donor.compared),
-                            disagree: countChosen(donor.disagree_indexes, donor.disagree)
+                            compared: this.donorPlacedCount(donor, donor.compared_indexes, chosenIndexes, donor.compared),
+                            disagree: this.donorPlacedCount(donor, donor.disagree_indexes, chosenIndexes, donor.disagree)
                         },
                         order
                     };
                 })
                 .filter(entry => entry.donor.matched > 0)
                 // Donors whose lengths agree with the release's own come first, by the `disagree` count
-                // recounted above for the chosen sides (from the server's per-track indexes: only the
-                // server knows the lengths of tracks this release already has)
+                // recounted above for the chosen sides (only the server knows the lengths of tracks this
+                // release already has, so it sends which tracks it compared); then most fills
                 .sort((a, b) => (a.donor.disagree > 0) - (b.donor.disagree > 0)
                     || b.donor.matched - a.donor.matched || a.order - b.order)
                 .map(entry => entry.donor);
+        },
+
+        /**
+         * How many of the tracks a donor's index list names (server track indexes, as the keys of
+         * `lengths`) are on the chosen sides.  Each is placed by Discogs position through
+         * `donorTrackIndex` exactly like a length; one that cannot be placed (split part, unknown
+         * position) is skipped.  Without the list (an older reply), the server's own total.
+         */
+        donorPlacedCount(donor, indexes, chosenIndexes, total) {
+            if (!Array.isArray(indexes)) return total;
+            return indexes.filter(key => {
+                const position = donor.positions?.[key];
+                if (position === undefined || position === null) return false;
+                return chosenIndexes.has(this.donorTrackIndex(position, key));
+            }).length;
+        },
+
+        /**
+         * The release track (index into `selectedRelease.tracks`) a donor's length belongs to, or -1.
+         * The donor's keys index the server's pristine tracklist, which splitting an index track
+         * reshapes, so the track is found by Discogs position: the one track with it that is not a
+         * split part (`umbrella`; none when the position is empty or shared by several).  `key` is
+         * the server index: while nothing was split the tracklist still has the server's shape, and
+         * the track at that index with that position is taken directly, which also serves duplicate
+         * and empty positions.  Once a part exists that shortcut is off: a shifted index could hold
+         * another track that merely shares the position.
+         */
+        donorTrackIndex(position, key) {
+            const tracks = this.selectedRelease?.tracks || [];
+            const unshifted = tracks.every(track => !track.umbrella);
+            const direct = tracks[Number(key)];
+            if (unshifted && direct && direct.position === position) return Number(key);
+            if (!position) return -1;
+            let found = -1;
+            for (let index = 0; index < tracks.length; index++) {
+                if (tracks[index].position !== position || tracks[index].umbrella) continue;
+                if (found !== -1) return -1;
+                found = index;
+            }
+            return found;
+        },
+
+        /** A donor's usable lengths as [{index, length}] on the current tracklist (unparseable or unplaceable ones are left out) */
+        donorFills(donor) {
+            const fills = [];
+            for (const [key, length] of Object.entries(donor.lengths || {})) {
+                const position = donor.positions?.[key];
+                if (position === undefined || position === null || this.parseTrackDuration(length) === null) continue;
+                const index = this.donorTrackIndex(position, key);
+                if (index !== -1) fills.push({ index, length });
+            }
+            return fills;
         },
 
         /** "fills 4 of 5 missing": the lengths this pressing can supply, out of the lengths the release lacks */
@@ -2532,6 +2630,11 @@ function vinylApp() {
             return checked === 1
                 ? `The 1 other pressing checked${of} doesn't have the missing lengths.`
                 : `No other pressing has the missing lengths among the ${checked} checked${of}.`;
+        },
+
+        /** Which tracks a release has, as positions with split parts marked: changes when an index track is split or merged */
+        releaseShape(release) {
+            return (release?.tracks || []).map(track => `${track.position}${track.umbrella ? '*' : ''}`).join('|');
         },
 
         /** The newest pressing this release's lengths were borrowed from (no Array.prototype.at: WKWebView before Safari 15.4) */
@@ -2605,11 +2708,10 @@ function vinylApp() {
             const chosenIndexes = new Set(this.targetTracks.map(track => track.releaseIdx));
             let filled = 0;
             const tracks = (release.tracks || []).map(track => ({ ...track }));
-            for (const [key, length] of Object.entries(donor.lengths || {})) {
-                const track = tracks[Number(key)];
-                if (!track || !chosenIndexes.has(Number(key))) continue;
+            for (const { index, length } of this.donorFills(donor)) {
+                const track = tracks[index];
+                if (!chosenIndexes.has(index)) continue;
                 if (this.parseTrackDuration(track.duration) !== null) continue;   // only missing lengths
-                if (this.parseTrackDuration(length) === null) continue;
                 track.duration = length;
                 filled++;
             }
@@ -2624,6 +2726,7 @@ function vinylApp() {
             };
             const edited = { ...release, tracks, lengthsBorrowedFrom: [...(release.lengthsBorrowedFrom || []), borrowed] };
             const fileId = this.currentFileId;
+            const shapeAfterBorrow = this.releaseShape(edited);
             // Without lengths the sides were only defaulted (full album).  Now that lengths exist the
             // length fit can pick the real side, unless the user chose sides since (even the same
             // ones as the default): that is theirs.  Mapping state is captured because the sides
@@ -2653,8 +2756,14 @@ function vinylApp() {
 
             this.notifyUndo(`Borrowed ${filled} track length${filled === 1 ? '' : 's'} from ${this.borrowedLabel(borrowed)}.`, () => {
                 // Another release or file replaced the copy since: nothing of this change is left to undo
+                // (a split or merge since changed the tracks' shape: Undo would discard it)
                 if (this.currentFileId !== fileId || this.lastBorrowedFrom(this.selectedRelease)?.borrowId !== borrowId) {
                     this.notify('The release has changed since; the borrowed lengths are no longer applied.', { type: 'info' });
+                    return;
+                }
+                if (this.releaseShape(this.selectedRelease) !== shapeAfterBorrow) {
+                    // The lengths are still applied; Undo would discard the split or merge made since
+                    this.notify('The release has changed since; this Undo no longer applies.', { type: 'warning', timeout: 6000 });
                     return;
                 }
                 this.selectedRelease = release;
@@ -2688,6 +2797,131 @@ function vinylApp() {
                 }
                 this.afterTargetsChanged();
             }, { fileId, type: 'success' });
+        },
+
+        // ---- Index tracks: split a suite into its parts ------------------
+
+        /**
+         * Index tracks (suites, classical works) of the selected release: one entry per work,
+         * kept as one (a single umbrella track carrying `parts`) or split (its parts as separate
+         * tracks, each remembering its `umbrella`).
+         */
+        get indexTracks() {
+            const entries = [];
+            (this.selectedRelease?.tracks || []).forEach((track, index) => {
+                if (track.parts?.length) {
+                    entries.push({ umbrella: track, unfolded: false, index, count: track.parts.length });
+                } else if (track.umbrella) {
+                    const last = entries[entries.length - 1];
+                    if (last?.unfolded && last.umbrella.position === track.umbrella.position &&
+                        last.umbrella.title === track.umbrella.title) last.count++;
+                    else entries.push({ umbrella: track.umbrella, unfolded: true, index, count: 1 });
+                }
+            });
+            return entries.map(entry => {
+                const parts = entry.umbrella.parts;
+                const first = parts[0].position, last = parts[parts.length - 1].position;
+                return { ...entry, title: entry.umbrella.title, range: first === last ? first : `${first}\u2013${last}` };
+            });
+        },
+
+        /** Positions of the umbrella tracks the user split: the server numbers and titles parts from this, never from the job */
+        get splitWorks() {
+            return this.indexTracks.filter(entry => entry.unfolded).map(entry => entry.umbrella.position);
+        },
+
+        /** Remember which works of the selected release are split, so another recording picking it starts split. */
+        rememberSplits() {
+            const release = this.selectedRelease;
+            if (!release?.id) return;
+            const positions = this.splitWorks;
+            if (positions.length) {
+                this._splitMemory[release.id] = { positions, prefix: this.prefixPartTitles !== false, fileId: this.currentFileId };
+            }
+            else delete this._splitMemory[release.id];
+        },
+
+        /**
+         * `release`, or a copy of it with the works remembered as split for its id split again
+         * (copy-on-write: the object may be a search result).  Works that are already split or no
+         * longer have parts are left alone.
+         */
+        withRememberedSplits(release) {
+            const remembered = this._splitMemory[release?.id]?.positions;
+            if (!remembered?.length || !Array.isArray(release.tracks)) return release;
+            if (!release.tracks.some(track => track.parts?.length && remembered.includes(track.position))) return release;
+            const tracks = [];
+            for (const track of release.tracks) {
+                if (track.parts?.length && remembered.includes(track.position)) {
+                    const umbrella = JSON.parse(JSON.stringify(track));
+                    tracks.push(...umbrella.parts.map(part => ({ position: part.position, title: part.title, duration: part.duration, umbrella })));
+                } else {
+                    tracks.push({ ...track });
+                }
+            }
+            return { ...release, tracks };
+        },
+
+        /** The first split work's first part as it will be titled, for the prefix checkbox; or ''. */
+        get partPrefixExample() {
+            const first = this.indexTracks.find(entry => entry.unfolded);
+            const part = first?.umbrella.parts[0];
+            return part ? this.partDisplayTitle({ title: part.title, umbrella: first.umbrella }) : '';
+        },
+
+        /**
+         * Replace an index track by its parts (or the parts by the index track), re-detect for the
+         * new track count (or ask first after hand edits) and offer Undo.  Copy-on-write like
+         * applyDonor: the release object may be a search result, and a later Undo can tell by
+         * identity whether this edit is still the current one.
+         */
+        setIndexUnfolded(entry, unfold) {
+            const release = this.selectedRelease;
+            if (!release || !entry || entry.unfolded === unfold) return;
+            if (this.analyzing || this.currentFileExporting) return;
+            const snapshot = {
+                sides: [...this.selectedSides],
+                all: this.selectedSides.length === this.sideChips.length
+            };
+            const fileId = this.currentFileId;
+            const umbrella = JSON.parse(JSON.stringify(entry.umbrella));
+            const replacement = unfold
+                ? umbrella.parts.map(part => ({ position: part.position, title: part.title, duration: part.duration, umbrella }))
+                : [umbrella];
+            const edited = { ...release, tracks: JSON.parse(JSON.stringify(release.tracks)) };
+            edited.tracks.splice(entry.index, unfold ? 1 : entry.count, ...replacement);
+            this.selectedRelease = edited;
+            const installed = this.selectedRelease;   // as read back (Alpine's proxy), for the identity check below
+            this.afterIndexChange(release.id, snapshot.all);
+            const sidesAfterEdit = [...this.selectedSides];
+            this.rememberSplits();
+
+            this.notifyUndo(unfold
+                ? `${umbrella.title}: split into ${umbrella.parts.length} parts.`
+                : `${umbrella.title}: kept as one track.`, () => {
+                // A later change of the release (another pick, borrowed lengths, another split) replaced
+                // the copy: putting the original back would discard it
+                if (this.currentFileId !== fileId || this.selectedRelease !== installed) {
+                    this.notify('The release has changed since; this Undo no longer applies.', { type: 'warning', timeout: 6000 });
+                    return;
+                }
+                // The sides come back only if still what this edit left: a choice made since is the user's
+                const sidesUnchanged = this.sidesEqualSelection(sidesAfterEdit);
+                this.selectedRelease = release;
+                if (sidesUnchanged) this.selectedSides = snapshot.sides;
+                this.rememberSplits();
+                this.afterIndexChange(release.id, false);
+            }, { fileId, type: 'success' });
+        },
+
+        /** The tracks changed shape: keep only sides that still exist, remap, re-detect (asks first after hand edits). */
+        afterIndexChange(releaseId, allSides) {
+            this.resetDonors();   // a donor list was fetched for the other shape
+            const sides = this.sideChips.map(chip => chip.side);
+            const kept = this.selectedSides.filter(side => sides.includes(side));
+            this.selectedSides = allSides || !kept.length ? sides : kept;
+            this.resetMappingToTargets();
+            if (this.selectedRelease?.id === releaseId) this.afterTargetsChanged();
         },
 
         // ---- Release cards: lengths, sides and fit -----------------------
@@ -3054,9 +3288,23 @@ function vinylApp() {
             return this.selectedRelease.tracks?.[releaseIdx] || null;
         },
 
+        /**
+         * Title as it will be exported: a split index-track part (it has `umbrella`) reads
+         * "Work: Part" while prefixPartTitles is on.  Mirrors MetadataHandler._part_title
+         * (a part already starting with the work title, case-insensitively, is kept as is;
+         * empty titles fall back to the other one).
+         */
+        partDisplayTitle(track) {
+            const partTitle = String(track?.title ?? '');
+            const workTitle = String(track?.umbrella?.title ?? '');
+            if (!track?.umbrella || !this.prefixPartTitles) return partTitle || workTitle;
+            if (!workTitle || partTitle.toLowerCase().startsWith(workTitle.toLowerCase())) return partTitle || workTitle;
+            return partTitle ? `${workTitle}: ${partTitle}` : workTitle;
+        },
+
         /** Label of a release track in the mapping dropdown: "B5 - Title" */
         trackOptionLabel(releaseTrack) {
-            return `${releaseTrack.position} - ${releaseTrack.title}`;
+            return `${releaseTrack.position} - ${this.partDisplayTitle(releaseTrack)}`;
         },
 
         /** Discogs length (seconds) of the track mapped to row idx, or null */
@@ -4690,7 +4938,9 @@ function vinylApp() {
                         track_boundaries: trackBoundaries,
                         output_format: this.outputFormat,
                         rumble_filter: this.rumbleFilter,
-                        declick: this.declick
+                        declick: this.declick,
+                        prefix_part_titles: this.prefixPartTitles !== false,
+                        split_works: this.splitWorks
                         // album_description is left out: the server uses the saved setting, so a box
                         // ticked in Settings and then cancelled never turns the lookups on
                     })

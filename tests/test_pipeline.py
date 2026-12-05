@@ -52,10 +52,12 @@ class FakeMetadata:
     def prepare_cover_for_embedding(self, path: Path) -> bytes:
         return b"fake-cover-bytes"
 
-    def tag_file(self, file_path, track, release, cover_data, output_format, track_numbering="vinyl"):
+    def tag_file(self, file_path, track, release, cover_data, output_format, track_numbering="vinyl",
+                 split_works=None, prefix_part_titles=True):
         self.tag_calls.append((file_path, track.vinyl_number, output_format))
 
-    def create_track_filename(self, track, release, output_format) -> str:
+    def create_track_filename(self, track, release, output_format, split_works=None,
+                              prefix_part_titles=True) -> str:
         return f"{track.vinyl_number}-track.{output_format}"
 
 
@@ -290,7 +292,7 @@ class DescribingMetadata(FakeMetadata):
         self.comments: list[Any] = []
 
     def tag_file(self, file_path, track, release, cover_data, output_format, track_numbering="vinyl",
-                 comment=None):
+                 split_works=None, prefix_part_titles=True, comment=None):
         self.comments.append(comment)
 
 

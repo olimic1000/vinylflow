@@ -20,6 +20,8 @@ class OutputSpec:
     bit_depth: str = "source"  # source | 24 (FLAC/AIFF)
     track_numbering: str = "sequential_disc_per_lp"
     album_description: bool = False  # Wikipedia lead paragraph in the Comment tag
+    split_works: tuple[str, ...] = ()  # positions of the index (umbrella) tracks the user split into parts
+    prefix_part_titles: bool = True  # split (index) track parts titled "Work: Movement"; False = bare part title
 
 
 @dataclass(frozen=True)
