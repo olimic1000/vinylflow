@@ -210,7 +210,7 @@ def test_guided_detection_reports_ffmpegs_own_error_not_the_command_line(session
     sid, _ = session
 
     def fail(path):
-        raise CalledProcessError(4294967295, ["C:\\Users\\someone\\ffmpeg.exe", "-i", str(path)],
+        raise CalledProcessError(4294967295, ["C:\\VinylFlow\\ffmpeg.exe", "-i", str(path)],
                                  stderr=b"source.wav: Permission denied\r\n")
 
     monkeypatch.setattr(api.audio_processor, "compute_envelope_and_peaks", fail)
