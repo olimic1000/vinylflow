@@ -75,6 +75,24 @@ session_store = SessionStore()
 websocket_connections: List[WebSocket] = []
 
 
+# ffmpeg repeats itself on a bad file; the end of its output names the failure.
+FFMPEG_ERROR_TAIL_CHARS = 600
+
+
+def describe_error(error: BaseException) -> str:
+    """Message for the UI. A failed ffmpeg run shows ffmpeg's own error text: str() of a
+    CalledProcessError is only the command line (full local paths) and the exit code."""
+    if isinstance(error, CalledProcessError):
+        stderr = error.stderr
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        stderr = (stderr or "").strip()
+        if stderr:
+            return f"FFmpeg failed: {stderr[-FFMPEG_ERROR_TAIL_CHARS:]}"
+        return f"FFmpeg failed with exit code {error.returncode} and no error message"
+    return str(error) or type(error).__name__
+
+
 def _session_status(session: Session) -> str:
     """Map Session.state → the UI status string the frontend expects.
 
@@ -624,7 +642,7 @@ def start_envelope(file_id: str, file_path: Path) -> "asyncio.Task":
                 _envelope_tasks.pop(file_id, None)
                 if not t.cancelled():
                     print(f"Envelope scan failed for {file_id}: {t.exception()}")
-                    _envelope_errors[file_id] = str(t.exception()) or type(t.exception()).__name__
+                    _envelope_errors[file_id] = describe_error(t.exception())
                 return
             _envelope_errors.pop(file_id, None)
             if session_store.get(file_id) is None:
@@ -958,11 +976,11 @@ async def analyze_file(request: AnalyzeRequest):
             {
                 "type": "error",
                 "file_id": request.file_id,
-                "message": f"Silence detection failed: {str(e)}",
+                "message": f"Silence detection failed: {describe_error(e)}",
                 "recoverable": True,
             }
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=describe_error(e))
 
 
 @app.post("/api/rescan")
@@ -1023,11 +1041,11 @@ async def rescan_file(request: RescanRequest):
             {
                 "type": "error",
                 "file_id": request.file_id,
-                "message": f"Smart rescan failed: {str(e)}",
+                "message": f"Smart rescan failed: {describe_error(e)}",
                 "recoverable": True,
             }
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=describe_error(e))
 
 
 MAX_SIDE_CHANGES = 8  # most side flips a scan request may ask for
@@ -1213,11 +1231,11 @@ async def analyze_guided(request: GuidedAnalyzeRequest):
             {
                 "type": "error",
                 "file_id": request.file_id,
-                "message": f"Guided detection failed: {str(e)}",
+                "message": f"Guided detection failed: {describe_error(e)}",
                 "recoverable": True,
             }
         )
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=describe_error(e))
 
 
 @app.get("/api/preview/{file_id}/{track_number}")
@@ -1346,8 +1364,7 @@ async def get_waveform_peaks(file_id: str):
     except HTTPException:
         raise   # 404: the recording was removed while waiting for its decode
     except CalledProcessError as e:
-        stderr = e.stderr.decode("utf-8", errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-        raise HTTPException(status_code=500, detail=f"FFmpeg failed: {stderr}")
+        raise HTTPException(status_code=500, detail=describe_error(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Peaks generation failed: {str(e)}")
 
