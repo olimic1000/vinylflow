@@ -205,6 +205,30 @@ def test_peaks_endpoint_reports_an_ffmpeg_failure(session, monkeypatch):
     assert response.json()["detail"] == "FFmpeg failed: broken input"
 
 
+def test_guided_detection_reports_ffmpegs_own_error_not_the_command_line(session, monkeypatch):
+    """Issue #112: the notice showed the command (local paths) and an exit code, never the cause."""
+    sid, _ = session
+
+    def fail(path):
+        raise CalledProcessError(4294967295, ["C:\\VinylFlow\\ffmpeg.exe", "-i", str(path)],
+                                 stderr=b"source.wav: Permission denied\r\n")
+
+    monkeypatch.setattr(api.audio_processor, "compute_envelope_and_peaks", fail)
+    client = TestClient(api.app)
+    response = client.post("/api/analyze-guided", json={"file_id": sid, "expected_tracks": 3})
+    assert response.status_code == 500
+    assert response.json()["detail"] == "FFmpeg failed: source.wav: Permission denied"
+    assert client.get(f"/api/scan/{sid}").json()["error"] == "FFmpeg failed: source.wav: Permission denied"
+
+
+def test_describe_error_without_ffmpeg_output_gives_the_exit_code_and_long_output_its_end():
+    assert api.describe_error(CalledProcessError(4294967295, "ffmpeg", stderr=b"")) == \
+        "FFmpeg failed with exit code 4294967295 and no error message"
+    long = api.describe_error(CalledProcessError(1, "ffmpeg", stderr="x" * 5000 + " the cause"))
+    assert long.endswith("the cause") and len(long) < 700
+    assert api.describe_error(ValueError("plain")) == "plain"
+
+
 def test_peaks_request_for_a_recording_removed_while_waiting_is_a_404(session):
     """Removing the recording (the real cleanup path) cancels its prep task; the waiting peaks
     request must answer 404, not the generic 500 "Peaks generation failed"."""
