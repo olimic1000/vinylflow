@@ -61,8 +61,10 @@ jobs:
 
           forbidden = [s.strip() for s in "${{ inputs.forbidden_strings }}".split(',') if s.strip()]
 
+          # /Users/qt is the Qt Company's build machine: PySide6 (bundled in the Windows
+          # build) ships SBOM files that name it. It is not a path from our build.
           path_patterns = [
-              re.compile(r'/Users/(?!you\b)[A-Za-z0-9._-]+'),
+              re.compile(r'/Users/(?!(?:you|qt)\b)[A-Za-z0-9._-]+'),
               re.compile(r'C:\\\\Users\\\\(?!you\b)[A-Za-z0-9._-]+', re.IGNORECASE),
           ]
 
