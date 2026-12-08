@@ -62,8 +62,11 @@ jobs:
           $ff | Format-List FullName,Length
           if ($ff.Length -lt 5MB) { throw "Bundled ffmpeg is only $($ff.Length) bytes: a shim, not ffmpeg" }
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          & $ff.FullName -version | Select-Object -First 1
+          # Read all of the output first: piping straight into Select-Object -First 1 closes
+          # the pipe early, and ffmpeg then sometimes exits with -1.
+          $version = & $ff.FullName -version
           if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg -version exited with $LASTEXITCODE" }
+          $version | Select-Object -First 1
           & $ff.FullName -v error -y -f lavfi -i "sine=frequency=440:duration=3" -ac 2 -ar 96000 -c:a pcm_s24le smoke.wav
           if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg could not write a WAV ($LASTEXITCODE)" }
           & $ff.FullName -v error -y -i smoke.wav -f s16le -acodec pcm_s16le -ac 1 -ar 8000 smoke.pcm
