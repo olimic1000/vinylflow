@@ -7,6 +7,10 @@ on:
         description: "Release tag to update (e.g. v0.2.0-beta6)"
         required: true
         default: "v0.2.0-beta6"
+      upload:
+        description: "Upload the zip to the release (untick to only build and test)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -48,6 +52,30 @@ jobs:
         run: |
           pyinstaller --clean -y VinylFlow.spec
 
+      # The bundled ffmpeg must work on its own. A Chocolatey shim copied into the app
+      # (issue #112) exits with -1 here, as it did on every user's machine.
+      - name: Test the bundled ffmpeg
+        shell: powershell
+        run: |
+          $ff = Get-ChildItem dist\VinylFlow\_internal\ffmpeg_bin -Filter ffmpeg*.exe | Select-Object -First 1
+          if (-not $ff) { throw "No ffmpeg.exe in dist\VinylFlow\_internal\ffmpeg_bin" }
+          $ff | Format-List FullName,Length
+          if ($ff.Length -lt 5MB) { throw "Bundled ffmpeg is only $($ff.Length) bytes: a shim, not ffmpeg" }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & $ff.FullName -version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg -version exited with $LASTEXITCODE" }
+          & $ff.FullName -v error -y -f lavfi -i "sine=frequency=440:duration=3" -ac 2 -ar 96000 -c:a pcm_s24le smoke.wav
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg could not write a WAV ($LASTEXITCODE)" }
+          & $ff.FullName -v error -y -i smoke.wav -f s16le -acodec pcm_s16le -ac 1 -ar 8000 smoke.pcm
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg could not decode a WAV ($LASTEXITCODE)" }
+          $pcm = (Get-Item smoke.pcm).Length
+          if ($pcm -ne 48000) { throw "Decoded $pcm bytes, expected 48000" }
+          & $ff.FullName -v error -y -i smoke.wav -c:a flac smoke.flac
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg could not encode FLAC ($LASTEXITCODE)" }
+          & $ff.FullName -v error -y -i smoke.wav -c:a libmp3lame -b:a 320k smoke.mp3
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg could not encode MP3 ($LASTEXITCODE)" }
+          Remove-Item smoke.wav,smoke.pcm,smoke.flac,smoke.mp3
+
       - name: Package unsigned Windows app
         shell: powershell
         run: |
@@ -56,6 +84,7 @@ jobs:
           Get-Item VinylFlow-windows-unsigned.zip | Format-List Name,Length,LastWriteTime
 
       - name: Replace release asset
+        if: ${{ inputs.upload }}
         env:
           GH_TOKEN: ${{ github.token }}
         shell: powershell

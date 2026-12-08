@@ -1,17 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-import shutil
 import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files
 
+sys.path.insert(0, str(Path(SPECPATH) / 'scripts'))
+from build_ffmpeg import build_ffmpeg
+
 
 WINDOWS_ICON = 'assets/VinylFlow.ico' if sys.platform.startswith('win') else None
-FFMPEG_PATH = shutil.which('ffmpeg')
-
-if not FFMPEG_PATH:
-    raise RuntimeError('ffmpeg was not found on PATH. Install ffmpeg before building.')
+# Not the ffmpeg on PATH as is: on Windows that is Chocolatey's shim, which does not
+# work outside the build machine (scripts/build_ffmpeg.py).
+FFMPEG_PATH = build_ffmpeg()
+print(f'Bundling ffmpeg: {FFMPEG_PATH} ({Path(FFMPEG_PATH).stat().st_size} bytes)')
 
 # certifi CA bundle — needed so requests/discogs_client can verify HTTPS certs.
 # Without this, every SSL connection from the packaged app fails with

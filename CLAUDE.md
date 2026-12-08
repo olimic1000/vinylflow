@@ -221,7 +221,7 @@ Also: guard `@click.away` with `!$event.ctrlKey` so Ctrl+click (which triggers `
 ## GitHub Actions
 
 - **Release version guard:** `windows-release.yml` and `macos-intel-release.yml` run `scripts/check_release_version.py <tag>` before building and fail when `version.py` does not match the tag; run it before the local arm64 build too. A stale version would offer itself as an update forever.
-- **`windows-release.yml`** — Manual trigger with `tag` input. Builds on `windows-latest`, installs FFmpeg via Chocolatey, runs PyInstaller, uploads `VinylFlow-windows-unsigned.zip` to the release.
+- **`windows-release.yml`** — Manual trigger with `tag` input (`upload: false` builds and tests without touching the release). Builds on `windows-latest`, installs FFmpeg via Chocolatey, runs PyInstaller, runs the bundled ffmpeg on its own (version, WAV decode, FLAC and MP3 encode), uploads `VinylFlow-windows-unsigned.zip` to the release. Chocolatey's `ffmpeg` on PATH is a shim that only works on the build machine: `VinylFlow.spec` bundles the real binary through `scripts/build_ffmpeg.py` (`VINYLFLOW_BUILD_FFMPEG` overrides), and refuses a Windows ffmpeg under 5 MB (#112).
 - **`privacy-guard.yml`** — Scans commits for secrets.
 - **`release-artifact-scan.yml`** — Scans release assets before publishing.
 
