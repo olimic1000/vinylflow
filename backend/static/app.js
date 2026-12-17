@@ -405,6 +405,7 @@ function vinylApp() {
         toasts: [],
         _toastSeq: 0,
         _toastTimers: {},
+        _gapToastId: null,     // the current "Leave a gap" offer (offerGapAfterFollow)
         pendingRemovals: {},   // fileId -> { file, order, wasCurrent, snapshot, search, committed, toastId }
 
         // Config
@@ -3493,7 +3494,8 @@ function vinylApp() {
          * Move track idx to [start, end].  Cuts that touch (guided detection makes them contiguous)
          * move together: a next track that started at the old end follows the new end, a previous
          * track that ended at the old start follows the new start, so no stretch of audio is left
-         * in no file.  A real gap stays a gap (a leftward end move makes it bigger); neighbours are
+         * in no file; when a neighbour followed a shrinking edge, an info toast offers to leave a gap
+         * instead (offerGapAfterFollow).  A real gap stays a gap (a leftward end move makes it bigger); neighbours are
          * otherwise only pushed when the regions would overlap.  Every track keeps at least
          * MIN_TRACK_LENGTH (a neighbour that is already shorter stops the edit at its cut), a
          * whole-region move keeps its length and shifts at the recording's end or a neighbour.
@@ -3550,6 +3552,17 @@ function vinylApp() {
             const startChanged = Math.abs(start - track.start) > EPS;
             if (!endChanged && !startChanged) return false;
 
+            // A neighbour that followed a shrinking edge (rather than being pushed by an overlap) could
+            // have been meant as a gap: offered afterwards.  Edges move one at a time or a whole region
+            // shifts one way, so at most one neighbour follows.
+            let followed = null;
+            if (next && nextFollows && end < next.start - EPS) {
+                followed = { neighbour: next, edge: 'start', before: next.start };
+            }
+            if (prev && prevFollows && start > prev.end + EPS) {
+                followed = { neighbour: prev, edge: 'end', before: prev.end };
+            }
+
             track.start = start;
             track.end = end;
             track.duration = end - start;
@@ -3562,7 +3575,51 @@ function vinylApp() {
                 prev.duration = prev.end - prev.start;
             }
             this.markEdited();
+            this.offerGapAfterFollow(track, followed);
             return true;
+        },
+
+        /**
+         * After a touching neighbour followed a cut (applyTrackBounds), an info toast offers
+         * "Leave a gap", which puts the neighbour's cut back: the only way to separate tracks whose
+         * cuts touch.  A newer offer replaces the older one (toasts with an action are never
+         * evicted).  The toast outlives the edit, so the action does nothing once another recording
+         * is open, this one is locked, the tracks were replaced, either cut moved since, or the
+         * neighbour would drop under MIN_TRACK_LENGTH.
+         */
+        offerGapAfterFollow(track, followed) {
+            if (this._gapToastId) this.dismissToast(this._gapToastId);
+            this._gapToastId = null;
+            if (!followed) return;
+            const { neighbour, edge, before } = followed;
+            const fileId = this.currentFileId;
+            const trackStart = track.start;
+            const trackEnd = track.end;
+            const followedTo = neighbour[edge];
+            const moved = (value, expected) => Math.abs(value - expected) > 1e-6;
+            const verb = edge === 'start' ? 'starts' : 'ends';
+            this._gapToastId = this.notify(
+                `Track ${neighbour.number} now ${verb} at ${this.formatTime(followedTo)} too: touching cuts move together.`,
+                {
+                    type: 'info',
+                    timeout: 8000,
+                    action: {
+                        label: 'Leave a gap',
+                        fn: () => {
+                            this._gapToastId = null;
+                            if (this.currentFileId !== fileId || this.currentFileExporting) return;
+                            if (!this.detectedTracks.includes(track) || !this.detectedTracks.includes(neighbour)) return;
+                            if (moved(track.start, trackStart) || moved(track.end, trackEnd) || moved(neighbour[edge], followedTo)) return;
+                            const restored = edge === 'start' ? neighbour.end - before : before - neighbour.start;
+                            if (restored < MIN_TRACK_LENGTH - 1e-6) return;
+                            neighbour[edge] = before;
+                            neighbour.duration = neighbour.end - neighbour.start;
+                            this.markEdited();
+                            this.syncRegion(neighbour);
+                        },
+                    },
+                },
+            );
         },
 
         /** Push a track's values onto its waveform region */
