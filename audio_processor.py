@@ -368,6 +368,15 @@ class AudioProcessor:
             self._probe_cache[key] = info
         return info
 
+    def effective_declick_for(self, file_path: Path, declick: Optional[str]) -> Optional[str]:
+        """``effective_declick`` for the sample rate of ``file_path`` (cached header read).
+
+        "off" and None pass through without probing."""
+        if not declick or declick == "off":
+            return declick
+        _, rate = self.probe_info(file_path)
+        return effective_declick(declick, rate)
+
     def padded_cut(self, file_path: Path, start: float, end: float):
         """``padded_window`` for a cut of ``file_path`` or None if the source
         can't be probed (callers then fall back to an unpadded cut)."""

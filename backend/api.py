@@ -16,6 +16,7 @@ from subprocess import CalledProcessError
 from typing import Annotated, List, Literal, Optional
 import asyncio
 import json
+import threading
 from datetime import datetime, timedelta
 
 import logging
@@ -34,6 +35,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import click_detection
 import import_folder
 import update_check
 from config import TRACK_NUMBERING_SCHEMES, Config
@@ -205,31 +207,45 @@ def get_session_path(file_id: str, filename: str = None) -> Path:
     return session_dir if filename is None else session_dir / filename
 
 
-def _cancel_task(task) -> None:
-    """Cancel an asyncio Task from the event loop or from a worker thread.
+def _cancel_tasks(tasks) -> None:
+    """Cancel asyncio Tasks from the event loop or from a worker thread.
 
     ``DELETE /api/queue`` runs ``cleanup_session`` in ``asyncio.to_thread``, and
     ``Task.cancel()`` is not thread-safe (asyncio debug mode raises "Non-thread-safe
-    operation"), so the cancel is handed to the task's loop; from the loop thread it
-    lands on the next iteration."""
-    if task is not None and not task.done():
-        task.get_loop().call_soon_threadsafe(task.cancel)
+    operation"), so the cancels are handed to the tasks' loop; from the loop thread they
+    land on the next iteration.  All go in one callback: a task awaiting another one (a
+    click scan awaiting the envelope) must see its own cancel before the other's
+    cancellation reaches it."""
+    running = [task for task in tasks if task is not None and not task.done()]
+    if running:
+        running[0].get_loop().call_soon_threadsafe(lambda: [task.cancel() for task in running])
+
+
+def _cancel_requested() -> bool:
+    """True when the running task itself was asked to cancel.
+
+    An awaiter of a shared task (a click scan awaiting the envelope) can be cancelled in the
+    same removal as that task; its own cancel must win over the 404 translation, or it would
+    end as a failure instead of cancelled."""
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
 
 
 def _forget_envelope(file_id: str) -> None:
-    """Drop and cancel a removed Session's envelope scan.
+    """Drop and cancel a removed Session's background work: envelope scan, MP3 preview
+    encode and click scans.
 
     Cancelling cannot stop a decode already running in a worker thread: ffmpeg
     runs to the end and its cache write into the removed session dir fails with
     OSError (caught).  Only the broadcast and the work after it are skipped, and
     a request awaiting the task gets 404."""
     _envelope_errors.pop(file_id, None)
-    _cancel_task(_envelope_tasks.pop(file_id, None))
     # The MP3 preview encode goes with it.  Cancelling stops waiting, not the ffmpeg thread: that
     # finishes into its .part file, which preconvert_to_mp3 unlinks on cancel (and the session
     # dir removal takes whatever is left).
-    _cancel_task(_preconvert_tasks.pop(file_id, None))
     _preconvert_failed.discard(file_id)
+    _cancel_tasks([_envelope_tasks.pop(file_id, None), _preconvert_tasks.pop(file_id, None),
+                   *_drop_click_scans(file_id)])
 
 
 def cleanup_session(file_id: str) -> bool:
@@ -349,15 +365,16 @@ class TrackMapping(BaseModel):
     discogs: str
 
 
+# Same values as audio_processor.DECLICK_LEVELS; a Literal makes FastAPI answer 422 for anything else.
+DeclickLevel = Literal["off", "light", "medium", "strong"]
+
+
 class TrackBoundary(BaseModel):
     number: int
     start: float
     end: float
     duration: float
-
-
-# Same values as audio_processor.DECLICK_LEVELS; a Literal makes FastAPI answer 422 for anything else.
-DeclickLevel = Literal["off", "light", "medium", "strong"]
+    declick: Optional[DeclickLevel] = None  # per-track click-removal strength; None = the panel setting
 BitDepthSetting = Literal["source", "24"]
 
 
@@ -671,9 +688,143 @@ async def get_envelope(session):
         # shield: a cancelled request must not cancel the shared background scan.
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        if task.cancelled():
+        if task.cancelled() and not _cancel_requested():
             raise HTTPException(status_code=404, detail="File not found")
         raise  # the request itself was cancelled
+
+
+# --- Click scans --------------------------------------------
+# One background task per (file_id, strength); results cached as
+# clicks_<strength>.json in the session dir.  Progress lives in memory.
+_click_tasks: dict = {}      # (file_id, strength) -> asyncio.Task
+_click_progress: dict = {}   # (file_id, strength) -> 0..1
+_click_errors: dict = {}     # (file_id, strength) -> message
+_click_cancel: dict = {}     # file_id -> threading.Event
+
+
+def _drop_click_scans(file_id: str) -> list:
+    """Stop and forget every click scan of a removed Session; returns their
+    tasks for the caller to cancel (``_cancel_tasks``)."""
+    event = _click_cancel.pop(file_id, None)
+    if event is not None:
+        event.set()  # the worker thread checks this between chunks
+    tasks = [_click_tasks.pop(key) for key in [k for k in _click_tasks if k[0] == file_id]]
+    for d in (_click_progress, _click_errors):
+        for key in [k for k in d if k[0] == file_id]:
+            d.pop(key, None)
+    return tasks
+
+
+def _click_cached(file_id: str, strength: str) -> Optional[dict]:
+    return click_detection.read_cache(click_detection.cache_path(get_session_path(file_id), strength), strength)
+
+
+def _click_view(file_id: str, strength: str, requested: str, payload: Optional[dict]) -> dict:
+    """Response body shared by POST and GET /api/clicks."""
+    key = (file_id, strength)
+    base = {"strength": strength, "requested": requested}
+    if payload is not None:
+        return {**base, "status": "done", "progress": 1.0, "count": payload["count"],
+                "times": payload["times"], "music_start": payload.get("music_start"),
+                "music_end": payload.get("music_end"), "scanned_at": payload.get("scanned_at")}
+    task = _click_tasks.get(key)
+    if task is not None and not task.done():
+        return {**base, "status": "running", "progress": _click_progress.get(key, 0.0)}
+    if key in _click_errors:
+        return {**base, "status": "error", "progress": 0.0, "error": _click_errors[key]}
+    return {**base, "status": "none", "progress": 0.0}
+
+
+async def _run_click_scan(file_id: str, session: Session, strength: str) -> None:
+    key = (file_id, strength)
+    loop = asyncio.get_running_loop()
+    cancel = _click_cancel.setdefault(file_id, threading.Event())
+    db = await get_envelope(session)
+    start, end = music_span(db, ENVELOPE_FRAME_S)
+    if end - start <= 0:
+        start, end = 0.0, session.source_duration
+
+    def progress(fraction: float) -> None:
+        _click_progress[key] = fraction
+        asyncio.run_coroutine_threadsafe(
+            broadcast_message({"type": "click_scan_progress", "file_id": file_id,
+                               "strength": strength, "progress": fraction}),
+            loop,
+        )
+
+    times = await asyncio.to_thread(
+        click_detection.scan_clicks, session.source_audio, start, end, strength,
+        session.source_duration, progress, cancel.is_set,
+    )
+    payload = click_detection.make_payload(strength, start, end, times)
+    click_detection.write_cache(click_detection.cache_path(get_session_path(file_id), strength), payload)
+    await broadcast_message({"type": "click_scan_complete", "file_id": file_id,
+                             "strength": strength, "count": len(times)})
+
+
+def start_click_scan(session: Session, strength: str) -> "asyncio.Task":
+    """Start (or join) the click scan of a Session at ``strength``."""
+    key = (session.id, strength)
+    task = _click_tasks.get(key)
+    if task is None or task.done():
+        _click_errors.pop(key, None)
+        _click_progress[key] = 0.0
+        task = asyncio.create_task(_run_click_scan(session.id, session, strength))
+        _click_tasks[key] = task
+
+        def _done(t: "asyncio.Task") -> None:
+            if t.cancelled():
+                return
+            if t.exception() is not None:
+                print(f"Click scan failed for {key}: {t.exception()}")
+                _click_errors[key] = str(t.exception())
+                asyncio.ensure_future(broadcast_message({
+                    "type": "click_scan_complete", "file_id": key[0], "strength": key[1],
+                    "count": 0, "error": str(t.exception())}))
+
+        task.add_done_callback(_done)
+    return task
+
+
+async def _click_scan_strength(session: Session, requested: str) -> str:
+    """Strength a scan really runs, caches and reports for the panel's ``requested`` one: the
+    panel's (``off`` scans at medium), as the source's rate allows (``effective_declick``), so
+    the scan finds what the export's remover would change.  The client compares its panel with
+    ``requested``, never with this."""
+    strength = click_detection.scan_strength(requested)
+    # Starlette's pool, not asyncio's default executor, which long encodes hold (see /api/audio's stat)
+    return await run_in_threadpool(audio_processor.effective_declick_for, session.source_audio, strength)
+
+
+class ClickScanRequest(BaseModel):
+    declick: DeclickLevel = "medium"   # panel strength; "off" scans at medium
+
+
+@app.post("/api/clicks/{file_id}")
+async def post_clicks(file_id: str, req: ClickScanRequest):
+    """Start (or join) a click scan; a cached result returns immediately."""
+    session = session_store.get(file_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    _require_source(session)
+    requested = req.declick
+    strength = await _click_scan_strength(session, requested)
+    cached = _click_cached(file_id, strength)
+    if cached is None:
+        start_click_scan(session, strength)
+    return _click_view(file_id, strength, requested, cached)
+
+
+@app.get("/api/clicks/{file_id}")
+async def get_clicks(file_id: str, declick: DeclickLevel = "medium"):
+    """Scan state / result for the strength the panel maps to; never blocks."""
+    session = session_store.get(file_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    _require_source(session)
+    requested = declick
+    strength = await _click_scan_strength(session, requested)
+    return _click_view(file_id, strength, requested, _click_cached(file_id, strength))
 
 
 # Background prep runs for this many files at a time: "Select all" in the import folder must

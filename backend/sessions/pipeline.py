@@ -144,7 +144,7 @@ def run(
                 temp_output,
                 spec.output_format,
                 rumble=spec.rumble_filter,
-                declick=spec.declick,
+                declick=track.declick or spec.declick,
                 bit_depth=spec.bit_depth,
             )
             if not extracted:
@@ -232,7 +232,9 @@ def _same_file(path: Path, source: Path) -> bool:
 
 
 def _build_tracks(session: Session) -> list[Track]:
-    """Convert Session boundaries into Tracks with vinyl_number applied.
+    """Convert Session boundaries into Tracks with vinyl_number and the optional
+    per-track ``declick`` override applied (``None`` = the export's setting; ``"off"`` is an
+    override that skips click removal for that track).
 
     Boundaries may be either ``audio_processor.Track`` (set by /api/analyze)
     or pydantic ``TrackBoundary`` (set by /api/process when the user
@@ -244,6 +246,7 @@ def _build_tracks(session: Session) -> list[Track]:
         existing = getattr(b, "vinyl_number", None)
         if existing is not None:
             t.vinyl_number = existing
+        t.declick = getattr(b, "declick", None) or None
         if t.number in session.mappings:
             t.vinyl_number = session.mappings[t.number]
         tracks.append(t)
