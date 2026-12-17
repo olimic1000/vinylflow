@@ -83,6 +83,26 @@ _PCM_CODEC_RE = re.compile(r"\bpcm_([suf])(\d+)(?:le|be)?\b")
 _BIT_ANNOTATION_RE = re.compile(r"\((\d+) bit\)")
 
 
+_CHANNELS_RE = re.compile(r"Audio:.*?,\s*\d+ Hz,\s*([^,\n]+)")
+
+
+def parse_channels(ffmpeg_stderr: str) -> Optional[int]:
+    """Channel count of the first audio stream from ffmpeg's header dump
+    (``mono``, ``stereo``, ``3 channels``; named surround layouts count as 3)."""
+    m = _CHANNELS_RE.search(ffmpeg_stderr or "")
+    if not m:
+        return None
+    word = m.group(1).strip()
+    if word == "mono":
+        return 1
+    if word == "stereo":
+        return 2
+    n = re.match(r"(\d+) channels", word)
+    if n:
+        return int(n.group(1))
+    return 3 if word else None
+
+
 def parse_source_bit_depth(ffmpeg_stderr: str) -> Optional[int]:
     """Parse the first audio stream's bit depth from ffmpeg's stderr header.
 
@@ -232,6 +252,42 @@ PROCESSING_FORMAT = "aformat=sample_fmts=dblp"
 
 DITHER_TO_16 = "aresample=osf=s16:dither_method=triangular"
 
+# --- Mains-hum notch ---------------------------------------------------------
+# Narrow ``bandreject`` notches (2nd-order biquads) at the fundamental and its first
+# harmonics.  Chosen by measurement (tests/hum_measure.py, tests/test_hum_filter.py):
+# synthetic music with a bass line sitting 1-3 % off the harmonics + kicks, and hum of
+# 7 harmonics at -45..-55 dBFS.  Q trades depth under mains drift against bass damage:
+#
+#   Q    min cut @0.1 %   @0.2 %   @0.3 % drift     bass-line damage   ghost >400 Hz
+#   12   32 dB            26 dB    23 dB             -5.8 dB            -16 dB
+#   20   28 dB            22 dB    18 dB             -8.1 dB            -21 dB   <- chosen
+#   30   24 dB            18 dB    15 dB             -10.1 dB           -24 dB
+#   50   20 dB            14 dB    11 dB             -12.9 dB           -29 dB
+#
+# Q=20 keeps >= 20 dB for +-0.2 % mains drift (exact-frequency hum: >100 dB).  Six harmonics
+# (60 -> 360 Hz, 50 -> 300 Hz): above that the hum is negligible and every extra notch only
+# adds bass damage.  Alternatives measured and rejected: a squared band-pass subtracted
+# stage by stage leaks less phase "ghost" above 400 Hz but lifts the whole 100-400 Hz range
+# by +1..2.5 dB; ``firequalizer`` cannot resolve a 3 Hz notch (max ~13k taps).
+HUM_FREQS = (50, 60)
+HUM_NOTCH_Q = 20
+HUM_HARMONICS = 6
+
+
+def hum_filter(freq: int, q: float = HUM_NOTCH_Q, harmonics: int = HUM_HARMONICS) -> str:
+    """``bandreject`` cascade removing ``freq`` Hz mains hum and its harmonics.
+
+    Starts with the double-precision conversion so it is also correct standalone: with the
+    s16 samples of a 16-bit source the narrow biquads would otherwise round after every
+    stage (measured: ~25 dB instead of >100 dB at 96 kHz).  The export chain strips that
+    prefix when it joins the notch, because it already starts with one."""
+    if freq not in HUM_FREQS:
+        raise ValueError(f"hum frequency must be 50 or 60 Hz, got {freq!r}")
+    notches = ",".join(
+        f"bandreject=f={freq * k}:width_type=q:w={q:g}" for k in range(1, harmonics + 1)
+    )
+    return f"{PROCESSING_FORMAT},{notches}"
+
 
 def target_bit_depth(setting: str, source_depth: Optional[int]) -> int:
     """Resolve the ``bit_depth`` setting ("source" | "24") to 16 or 24.
@@ -248,16 +304,20 @@ def split_export_filters(
     rumble: bool,
     declick: str = "off",
     dither_to_16: bool = False,
+    hum: int = 0,
 ) -> Optional[Tuple[str, Optional[str]]]:
     """``(main_chain, dither)`` pieces of the export chain, or None when there is
     no processing.  ``main_chain`` is a double-precision conversion, then rumble ->
-    declick; ``dither`` is the trailing 16-bit conversion (None unless ``dither_to_16``).
-    Kept apart so padded cuts can trim between the two.
+    hum notch -> declick; ``dither`` is the trailing 16-bit conversion (None unless
+    ``dither_to_16``).  Kept apart so padded cuts can trim between the two.
+    ``hum`` is the mains frequency (50/60) or 0/None for off.
 
     The ``aformat`` comes first because ``highpass`` accepts 16-bit integer samples: with
     rumble alone ffmpeg would stay in s16, making the dither a plain repack and leaving
     the low 8 bits of a 24-bit export empty (``adeclick`` already forces doubles)."""
     filters = [RUMBLE_FILTER] if rumble else []
+    if hum:
+        filters.append(hum_filter(hum).removeprefix(PROCESSING_FORMAT + ","))  # the chain gets one, up front
     if declick and declick != "off":
         if declick not in DECLICK_PRESETS:
             raise ValueError(f"unknown declick strength: {declick!r}")
@@ -272,17 +332,19 @@ def build_export_filters(
     rumble: bool,
     declick: str = "off",
     dither_to_16: bool = False,
+    hum: int = 0,
 ) -> Optional[str]:
     """Build the ffmpeg ``-af`` chain used for export.
 
-    Order: double-precision conversion -> rumble filter -> click/pop removal (``declick`` = off|light|medium|strong).
+    Order: double-precision conversion -> rumble filter -> mains-hum notch (``hum`` = 50|60)
+    -> click/pop removal (``declick`` = off|light|medium|strong).
     When processing runs and ``dither_to_16`` is set, the chain ends with a
     triangular-dithered 16-bit conversion.  Returns None when there is no
     processing (the chain is never just a dither, so unprocessed 16->16 stays
     bit-exact).  No loudnorm: it levelled every track to the same loudness and
     resampled the output to 192 kHz.
     """
-    parts = split_export_filters(rumble, declick, dither_to_16)
+    parts = split_export_filters(rumble, declick, dither_to_16, hum)
     if parts is None:
         return None
     main, dither = parts
@@ -604,6 +666,7 @@ class AudioProcessor:
         rumble: bool = False,
         declick: str = "off",
         bit_depth: str = "source",
+        hum: int = 0,
     ) -> bool:
         """
         Extract a single track and convert to the specified format.
@@ -616,6 +679,7 @@ class AudioProcessor:
             verbose: Print detailed output
             rumble: apply the 15 Hz rumble high-pass
             declick: click/pop removal strength (off|light|medium|strong)
+            hum: mains frequency (50/60) for the hum notch, 0 = off
             bit_depth: "source" (16-bit sources stay 16-bit) or "24"; FLAC/AIFF only
 
         Returns:
@@ -638,6 +702,7 @@ class AudioProcessor:
             rumble,
             declick,
             dither_to_16=(depth == 16 and output_format in ("flac", "aiff")),
+            hum=hum,
         )
         # Filtered cuts are read with pre/post-roll and trimmed sample-exactly
         # after the filters (dither last); unfiltered cuts stay untouched.

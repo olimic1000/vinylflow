@@ -146,6 +146,7 @@ def run(
                 rumble=spec.rumble_filter,
                 declick=spec.declick,
                 bit_depth=spec.bit_depth,
+                hum=spec.hum_freq,
             )
             if not extracted:
                 # ffmpeg failed or timed out and may have left a partial file: never tag or

@@ -42,6 +42,10 @@ let globalListenersBound = false;
 // Tail of the panel's save requests (see saveExportDefault). Module-level, not on the Alpine
 // object: Alpine proxies objects, and a proxied Promise throws on `.then`.
 let exportDefaultSaveChain = Promise.resolve();
+// Settings fields saveExportDefault mirrors from the server's reply into `config`.
+const EXPORT_DEFAULT_CONFIG_FIELDS = ['rumble_filter', 'declick', 'hum_filter', 'hum_freq'];
+// The hum notch covers the fundamental and this many harmonics (audio_processor.HUM_HARMONICS).
+const HUM_NOTCH_HARMONICS = 6;
 // Where the player volume (0-1) is remembered between sessions
 // The server refuses an imported source that vanished (410) or changed since its import (409)
 const SOURCE_REFUSED_STATUSES = new Set([409, 410]);
@@ -396,6 +400,11 @@ function vinylApp() {
         // Audio processing panel. The defaults persist via saveExportDefault and are sent with each export.
         rumbleFilter: false,   // 15 Hz high-pass
         declick: 'off',        // 'off' | 'light' | 'medium' | 'strong'
+        humFilter: false,      // mains-hum notch (+ harmonics)
+        humFreq: 60,           // 50 | 60
+        // Hum detector (silent stretches only), per file id:
+        // {status: 'loading'|'error'} or {status: 'done', detected: 50|60|null, level_dbfs, prominence_db, harmonics}
+        humInfo: {},
         declickLevels: [
             { id: 'off', label: 'Off' }, { id: 'light', label: 'Light' },
             { id: 'medium', label: 'Medium' }, { id: 'strong', label: 'Strong' }
@@ -417,6 +426,8 @@ function vinylApp() {
             output_dir: '',
             rumble_filter: false,
             declick: 'off',
+            hum_filter: false,
+            hum_freq: 60,
             bit_depth: 'source',    // FLAC/AIFF depth: 'source' (match the recording) or '24'
             hide_support_ask: false,
             album_description: false,  // Wikipedia lead paragraph in the Comment tag (off by default)
@@ -584,6 +595,7 @@ function vinylApp() {
 
                 case 'scan_complete':
                     this.applyScan(data.file_id, data);
+                    this.fetchHum(data.file_id);   // envelope ready: look for hum in the silent stretches
                     break;
 
                 case 'progress':
@@ -736,6 +748,8 @@ function vinylApp() {
         syncPanelFromConfig(data) {
             this.rumbleFilter = !!data.rumble_filter;
             this.declick = this.normDeclick(data.declick);
+            this.humFilter = !!data.hum_filter;
+            this.humFreq = this.normHumFreq(data.hum_freq);
         },
 
         /**
@@ -761,22 +775,29 @@ function vinylApp() {
                 });
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
-                this.mirrorPanelToConfig(data.rumble_filter, data.declick);
+                this.mirrorPanelToConfig(data);
             } catch (error) {
                 console.error('Failed to save export default:', error);
                 // Settings must show (and a later Save must re-send) what the panel shows, not the old default.
-                this.mirrorPanelToConfig(this.rumbleFilter, this.declick);
+                this.mirrorPanelToConfig({
+                    rumble_filter: this.rumbleFilter, declick: this.declick,
+                    hum_filter: this.humFilter, hum_freq: this.humFreq
+                });
                 // The panel keeps what was chosen, so this export still uses it.
                 this.notify("Couldn't save this as your default. This export still uses it.", { type: 'warning' });
             }
         },
 
-        /** Write the panel's two values into `config` and the open Settings snapshot, if any. */
-        mirrorPanelToConfig(rumbleFilter, declick) {
+        /**
+         * Write the panel's values (the server's reply, or the panel's own on a failed save)
+         * into `config` and the open Settings snapshot, if any. A field the reply lacks is left alone.
+         */
+        mirrorPanelToConfig(values) {
             for (const target of [this.config, this.settingsSnapshot]) {
                 if (!target) continue;
-                target.rumble_filter = rumbleFilter;
-                target.declick = declick;
+                for (const field of EXPORT_DEFAULT_CONFIG_FIELDS) {
+                    if (values[field] !== undefined) target[field] = values[field];
+                }
             }
         },
 
@@ -792,6 +813,77 @@ function vinylApp() {
             if (level === this.declick) return;
             this.declick = level;
             this.saveExportDefault({ declick: level });
+        },
+
+        // ---- Hum removal ----------------------------------------------------
+
+        /** The mains frequency the panel and Settings offer: 50, else 60 */
+        normHumFreq(value) { return Number(value) === 50 ? 50 : 60; },
+
+        /** "60, 120 \u2026 360 Hz" for the caution note under the Hum removal toggle */
+        humNoteFreqs(freq) {
+            const fundamental = this.normHumFreq(freq);
+            return `${fundamental}, ${2 * fundamental} \u2026 ${HUM_NOTCH_HARMONICS * fundamental} Hz`;
+        },
+
+        /** Toggle hum removal and remember it as the default */
+        toggleHum() {
+            this.humFilter = !this.humFilter;
+            this.saveExportDefault({ hum_filter: this.humFilter });
+        },
+
+        /** Choose the mains frequency (50 / 60 Hz) and remember it as the default */
+        setHumFreq(freq) {
+            freq = this.normHumFreq(freq);
+            if (freq === this.humFreq) return;
+            this.humFreq = freq;
+            this.saveExportDefault({ hum_freq: freq });
+        },
+
+        /** Hum detection for a file (it analyses only the silent stretches); an error is retried on the next call */
+        async fetchHum(fileId) {
+            const known = this.humInfo[fileId];
+            if (known && known.status !== 'error') return;
+            this.humInfo = { ...this.humInfo, [fileId]: { status: 'loading' } };
+            try {
+                const res = await fetch(`/api/hum/${fileId}`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const data = (await res.json()) || {};
+                this.humInfo = { ...this.humInfo, [fileId]: {
+                    status: 'done', detected: data.detected || null, level_dbfs: data.level_dbfs,
+                    prominence_db: data.prominence_db, harmonics: data.harmonics || [] } };
+            } catch (error) {
+                console.warn('Hum detection unavailable:', error);
+                this.humInfo = { ...this.humInfo, [fileId]: { status: 'error' } };
+            }
+        },
+
+        /**
+         * The muted hint under the hum control: offers to turn hum removal on at the detected
+         * frequency, or (already on at the other frequency) to switch.  null when there is nothing to say.
+         */
+        humSuggestion() {
+            const info = this.humInfo[this.currentFileId];
+            if (!info || info.status !== 'done' || !info.detected) return null;
+            const freq = info.detected;
+            if (!this.humFilter) {
+                const level = Number.isFinite(info.level_dbfs) ? ` (\u2212${Math.abs(Math.round(info.level_dbfs))} dBFS)` : '';
+                return { kind: 'on', freq, text: `Hum detected at ${freq} Hz${level}`, action: 'Turn on' };
+            }
+            if (this.humFreq !== freq) {
+                return { kind: 'switch', freq, text: `Hum detected at ${freq} Hz, not ${this.humFreq} Hz`,
+                         action: `Switch to ${freq} Hz` };
+            }
+            return null;
+        },
+
+        /** Apply the suggestion: hum removal on, at the detected frequency */
+        applyHumSuggestion() {
+            const suggestion = this.humSuggestion();
+            if (!suggestion) return;
+            this.humFilter = true;
+            this.humFreq = suggestion.freq;
+            this.saveExportDefault({ hum_filter: true, hum_freq: suggestion.freq });
         },
 
         /**
@@ -1442,6 +1534,8 @@ function vinylApp() {
             this.currentFile = this.uploadedFiles.find(f => f.id === fileId);
             if (this.currentFile && !(this.currentFile.musicDuration > 0)) {
                 this.fetchScan(fileId);
+            } else if (this.currentFile) {
+                this.fetchHum(fileId);   // scan already done: no scan_complete will announce it
             }
             this.clearEditState();
             this.resetSearchResults();
@@ -2489,7 +2583,10 @@ function vinylApp() {
                 const response = await fetch(`/api/scan/${fileId}`);
                 if (!response.ok) return;
                 const data = await response.json();
-                if (data.ready) this.applyScan(fileId, data);
+                if (data.ready) {
+                    this.applyScan(fileId, data);
+                    this.fetchHum(fileId);
+                }
             } catch (error) {
                 console.warn('Scan status unavailable:', error);
             }
@@ -4939,6 +5036,8 @@ function vinylApp() {
                         output_format: this.outputFormat,
                         rumble_filter: this.rumbleFilter,
                         declick: this.declick,
+                        hum_filter: this.humFilter,
+                        hum_freq: this.humFreq,
                         prefix_part_titles: this.prefixPartTitles !== false,
                         split_works: this.splitWorks
                         // album_description is left out: the server uses the saved setting, so a box

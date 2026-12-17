@@ -236,6 +236,7 @@
         .volume-slider:focus-visible { outline: 3px solid #1E1E1E; outline-offset: 2px; }
         /* Audio processing panel: a dark focus ring (>= 3:1 on the card and on the amber selected segment) */
         .panel-toggle:focus-visible { outline: 2px solid #1E1E1E; outline-offset: 2px; }
+        .panel-link:focus-visible { outline: 2px solid #1E1E1E; outline-offset: 2px; }
         .panel-segment:focus-visible { outline: 3px solid #1E1E1E; outline-offset: -3px; }
         .track-btn:focus-visible, .track-field:focus-visible, .play-btn:focus-visible {
             outline: 2px solid #1E1E1E;
@@ -513,6 +514,20 @@
                             Rumble filter by default
                         </label>
                         <p class="text-xs mt-1" style="color: #5E5E5A;">Removes inaudible turntable rumble below 15 Hz.</p>
+                    </div>
+                    <div data-testid="settings-hum">
+                        <label class="flex items-center gap-2 text-sm font-medium text-secondary cursor-pointer">
+                            <input type="checkbox" x-model="config.hum_filter" class="w-4 h-4 rounded" style="accent-color: #E5A100;">
+                            Hum removal by default
+                        </label>
+                        <div x-show="config.hum_filter" x-cloak class="mt-2">
+                            <select x-model.number="config.hum_freq" aria-label="Mains frequency" class="px-3 py-2 border focus-primary rounded-md" style="border-color: #8A8A86;">
+                                <option :value="50" :selected="Number(config.hum_freq) === 50">50 Hz</option>
+                                <option :value="60" :selected="Number(config.hum_freq) !== 50">60 Hz</option>
+                            </select>
+                        </div>
+                        <p class="text-xs mt-1" style="color: #5E5E5A;">Removes mains hum (50/60 Hz and harmonics). The Audio processing panel suggests it when a file has hum.</p>
+                        <p class="text-xs mt-1" style="color: #5E5E5A;" data-testid="settings-hum-caution">Use only if you hear hum. It cuts narrow notches at <span x-text="humNoteFreqs(config.hum_freq)">60, 120 &hellip; 360 Hz</span>, which can quiet bass notes close to those frequencies (by up to several dB). Listen to a bass-heavy record before keeping it on.</p>
                     </div>
                     <div>
                         <label class="block text-sm font-medium text-secondary mb-1" for="settings-declick">Click &amp; pop removal by default</label>
@@ -1309,6 +1324,32 @@
                                     <span x-text="rumbleFilter ? '✓ Rumble filter: on' : 'Rumble filter: off'"></span>
                                 </button>
                                 <p class="mt-2 text-xs" style="color: #5E5E5A;">Removes inaudible turntable rumble below 15 Hz.</p>
+                            </div>
+
+                            <!-- Hum removal -->
+                            <div class="mt-4" data-testid="hum-control">
+                                <button type="button" @click="toggleHum()" :aria-pressed="humFilter"
+                                        class="panel-toggle cursor-pointer px-4 py-2 rounded-lg border-2 transition text-sm font-medium"
+                                        :style="humFilter ? 'background-color: #E5A100; border-color: #E5A100; color: #1A1A1A; font-weight: 600;' : 'border-color: #8A8A86;'"
+                                        :class="!humFilter ? 'hover:bg-card' : ''">
+                                    <span x-text="humFilter ? '✓ Hum removal: on' : 'Hum removal: off'"></span>
+                                </button>
+                                <div x-show="humFilter" x-cloak class="mt-2 inline-flex rounded-lg overflow-hidden border-2" style="border-color: #8A8A86;" role="group" aria-label="Mains frequency">
+                                    <template x-for="mainsHz in [50, 60]" :key="mainsHz">
+                                        <button type="button" @click="setHumFreq(mainsHz)" class="panel-segment px-4 py-1.5 text-sm"
+                                                :aria-pressed="humFreq === mainsHz"
+                                                :style="humFreq === mainsHz ? 'background-color: #E5A100; color: #1A1A1A; font-weight: 600;' : ''"
+                                                x-text="(humFreq === mainsHz ? '✓ ' : '') + mainsHz + ' Hz'"></button>
+                                    </template>
+                                </div>
+                                <p x-show="humSuggestion()" x-cloak class="mt-2 text-xs" style="color: #5E5E5A;" data-testid="hum-suggestion">
+                                    <span x-text="humSuggestion() && humSuggestion().text"></span> &mdash;
+                                    <!-- #7A5200 on the panel (#F0EFEB): 6.0:1 -->
+                                    <button type="button" @click="applyHumSuggestion()" class="panel-link underline cursor-pointer font-medium" style="color: #7A5200;"
+                                            x-text="humSuggestion() && humSuggestion().action"></button>
+                                </p>
+                                <p class="mt-2 text-xs" style="color: #5E5E5A;">Removes mains hum (50/60 Hz and harmonics).</p>
+                                <p class="mt-1 text-xs" style="color: #5E5E5A;" data-testid="hum-caution">Use only if you hear hum. It cuts narrow notches at <span x-text="humNoteFreqs(humFreq)">60, 120 &hellip; 360 Hz</span>, which can quiet bass notes that sit close to those frequencies (by up to several dB). Listen to a bass-heavy record before keeping it on.</p>
                             </div>
 
                             <!-- Click & pop removal -->
