@@ -40,6 +40,7 @@ vinylflow/
 ├── config.py               # Config management (settings.json > .env > env vars)
 ├── audio_processor.py      # Silence detection, track splitting, ffmpeg wrappers
 ├── import_folder.py        # Pure import-folder path logic: listing, name resolution (no traversal/symlink escape), overlap check
+├── click_detection.py      # Click scan: residual (original - declicked) in ffmpeg, chunk planning, thresholds, cache
 ├── track_boundaries.py     # Pure track-boundary math (gaps, envelope, music span, guided placement, refine_cuts)
 ├── album_description.py    # Wikipedia lead paragraph for the Comment tag, found via Wikidata by Discogs master/release id (cached)
 ├── track_matching.py       # Pure title normalization + tracklist matching (borrowed lengths)
@@ -116,9 +117,11 @@ Every Discogs request (search, release fetches, the length-donor lookup, the `/a
 | GET | `/api/release/{release_id}` | Full release + tracklist (server-side cached); fills a search card |
 | GET | `/api/release/{release_id}/description` | `{status: found/none/error, text, title, url}` (album's Wikipedia lead paragraph; `{status: disabled}` without any lookup when the setting is off) |
 | GET | `/api/release/{release_id}/length-donors` | `{donors, checked, versions}`: other pressings of the same master with matching track lengths; `checked` = versions read, `versions` = the master's total minus the release (null if unknown) (rate-limited, <=12 fetches, cached; progress via WS `donor_progress`) |
-| POST | `/api/process` | Start background processing job (`rumble_filter` bool and `declick` off/light/medium/strong, else `restoration_level` from an old open page, 1 = rumble + light, other values off; a bad `declick` is 422; `album_description` optional: `false` turns the saved setting off for this export; it can never turn it on) |
+| POST | `/api/process` | Start background processing job (`track_boundaries[].declick` optional per-track click-removal override, a bad value is 422; `rumble_filter` bool and `declick` off/light/medium/strong, else `restoration_level` from an old open page, 1 = rumble + light, other values off; a bad `declick` is 422; `album_description` optional: `false` turns the saved setting off for this export; it can never turn it on) |
 | GET | `/api/process/{job_id}` | Poll job status |
 | GET/DELETE | `/api/queue`, `/api/queue/{file_id}` | Manage upload queue |
+| POST | `/api/clicks/{file_id}` | Start/join a click scan `{declick}` (`off` scans at medium; a bad value is 422); a cached result returns at once; 410/409 like the other source-reading endpoints |
+| GET | `/api/clicks/{file_id}?declick=` | `{status: none/running/done/error, progress, strength, requested, times?, count?}`; never blocks. `strength` = what the scan ran at, `requested` = what was asked (WebSocket `click_scan_progress` / `click_scan_complete`) |
 | GET/PUT | `/api/config` | Read/write audio settings, incl. `rumble_filter`, `declick`, `bit_depth` (bad values 422) |
 | POST | `/api/setup/discogs-token` | Save Discogs token |
 | GET | `/api/update-check` | `{status: current/available/error/disabled, current, desktop, latest?, release_url?, download_url?}`: `version.__version__` vs GitHub `releases/latest` (`update_check.UpdateChecker`; cached 6 h, a failure retried after 30 min; `disabled`, with no request, when `check_updates` is off). A desktop build reports `available` only once the release has its platform's zip (`desktop_asset_name`), and links the install page; Docker/source link the README's Updating section. An odd tag never counts as newer |
@@ -129,6 +132,15 @@ Every Discogs request (search, release fetches, the length-donor lookup, the `/a
 ## Detection internals
 
 `/api/analyze-guided` tries best-match alignment, then the gap/scale model (all lengths known), then count-based detection. How each step works, the constants and how they were tuned: [docs/guided-detection.md](docs/guided-detection.md).
+
+---
+
+## Click detection and per-track strength
+
+- **Detection** (`click_detection.py`): the scan finds what the remover would change. The music span (from the envelope) is decoded in ~60 s chunks with 0.5 s margins (`plan_chunks`; events are kept only in the chunk's owned span, so overlaps never duplicate), mono 44.1 kHz. One ffmpeg graph outputs `original - declicked(strength)` (the residual) plus the original; residual impulses above `max(-50 dBFS, local RMS -20 dB, 3x local roughness)` merge within 20 ms into click times. Roughness (median |2nd difference|) keeps surface hiss and busy music from flooding the result. Memory stays bounded to one chunk. Known limit: hard drum attacks that `adeclick` also treats as clicks are reported.
+- **Cache and jobs:** `clicks_<strength>.json` in the session dir (atomic write; invalidated when the preset string or `DETECTOR_VERSION` changes). One asyncio task per (file, strength) like the envelope; `_forget_envelope` cancels them with the session (`_cancel_tasks` hands every cancel to the loop in one callback and `_cancel_requested` lets a scan that awaits the envelope end as cancelled, not as a 404 failure). The frontend derives per-track counts from the file-wide times (so they follow boundary edits), draws a density strip canvas on the waveform wrapper (`refreshClickStrip`, redrawn on zoom/redraw/ready) and re-scans when the panel strength changes while a scan is on screen. "Scan for clicks" in the Tracks header starts one.
+- **Rate-aware strength:** above `DECLICK_MAX_RATE_FOR_STRONGER_HZ` (48 kHz) a Medium or Strong request runs as Light (`effective_declick`; `AudioProcessor.effective_declick_for(path, declick)` reads the rate from the cached `probe_info`). The scan goes through it (`_click_scan_strength`): it runs, caches as `clicks_<effective>.json` and reports `strength` = what it ran at; the reply keeps `requested` = what the panel sent. The client compares the panel with `requested` (`clickScanMatchesPanel`; Off and Medium share one scan), never with `strength`, or a Strong request answered as Light would re-scan forever.
+- **Per-track override:** `track_boundaries[].declick` (optional; absent = panel setting, `off` is an override that skips click removal for that track). `pipeline._build_tracks` puts it on the `Track`, `extract_track` gets `track.declick or spec.declick` and applies `effective_declick`. The row's "Declick" select (`setTrackDeclick`) is disabled and refuses while detecting or exporting.
 
 ---
 
