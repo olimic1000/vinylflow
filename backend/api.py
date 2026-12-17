@@ -35,10 +35,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import import_folder
+import silence_analysis
 import update_check
 from config import TRACK_NUMBERING_SCHEMES, Config
 from audio_processor import (
-    AudioProcessor, ENVELOPE_FRAME_S, LEGACY_RESTORE, SUPPORTED_INPUT_EXTENSIONS, OUTPUT_FORMATS,
+    AudioProcessor, ENVELOPE_FRAME_S, HUM_FREQS, LEGACY_RESTORE, SUPPORTED_INPUT_EXTENSIONS, OUTPUT_FORMATS,
     run_ffmpeg,
 )
 from track_boundaries import (
@@ -230,6 +231,7 @@ def _forget_envelope(file_id: str) -> None:
     # dir removal takes whatever is left).
     _cancel_task(_preconvert_tasks.pop(file_id, None))
     _preconvert_failed.discard(file_id)
+    _cancel_task(_analysis_tasks.pop(file_id, None))
 
 
 def cleanup_session(file_id: str) -> bool:
@@ -370,12 +372,21 @@ class ProcessRequest(BaseModel):
     output_format: str = "flac"  # 'flac', 'mp3', or 'aiff'
     rumble_filter: Optional[bool] = None   # 15 Hz high-pass
     declick: Optional[DeclickLevel] = None  # click & pop removal strength
+    hum_filter: bool = False     # mains-hum notch
+    hum_freq: int = 60           # 50 | 60 Hz (ignored while hum_filter is off, so an old page sending 50 is harmless)
     restoration_level: int = 0   # an old open page still sends this: 1 = rumble + light (used only when neither field above is sent)
     # Positions of the index (umbrella) tracks the user split into parts; the server never infers it
     split_works: List[Annotated[str, Field(min_length=1, max_length=MAX_SPLIT_WORK_POSITION)]] = Field(
         default_factory=list, max_length=MAX_SPLIT_WORKS)
     prefix_part_titles: bool = True  # title split (index) track parts "Work: Movement"; False = bare part title
     album_description: Optional[bool] = None  # Wikipedia lead paragraph in the Comment tag; the request can only turn the saved setting off
+
+
+def _check_hum_freq(value) -> int:
+    """The mains frequency, or 422: a bool is not a frequency even though ``True == 1``."""
+    if isinstance(value, bool) or value not in HUM_FREQS:
+        raise HTTPException(status_code=422, detail="hum_freq must be 50 or 60")
+    return int(value)
 
 
 def _resolve_cleanup(request: ProcessRequest) -> tuple:
@@ -387,6 +398,12 @@ def _resolve_cleanup(request: ProcessRequest) -> tuple:
     return bool(rumble), declick
 
 
+def _resolve_hum(request: ProcessRequest) -> int:
+    """The mains frequency for the hum notch, or 0 when ``hum_filter`` is off: ``hum_freq``
+    on its own never turns the notch on, and is only validated while it is used."""
+    return _check_hum_freq(request.hum_freq) if request.hum_filter else 0
+
+
 class ConfigUpdate(BaseModel):
     silence_threshold: Optional[float] = None
     min_silence_duration: Optional[float] = None
@@ -395,6 +412,8 @@ class ConfigUpdate(BaseModel):
     track_numbering: Optional[str] = None
     rumble_filter: Optional[bool] = None
     declick: Optional[DeclickLevel] = None
+    hum_filter: Optional[bool] = None
+    hum_freq: Optional[int] = None           # 50 | 60, else 422
     bit_depth: Optional[BitDepthSetting] = None
     hide_support_ask: Optional[bool] = None
     album_description: Optional[bool] = None
@@ -674,6 +693,64 @@ async def get_envelope(session):
         if task.cancelled():
             raise HTTPException(status_code=404, detail="File not found")
         raise  # the request itself was cancelled
+
+
+# Silent-stretch analysis (mains-hum detector): one task per recording, its result cached as
+# silence_analysis.json in the session dir.  It decodes only the silent stretches (<= ~30 s).
+_analysis_tasks: dict = {}
+
+
+def _compute_silence_analysis(file_id: str, source: Path, db) -> dict:
+    """Blocking: the cached result, else analyse the silent stretches and cache it."""
+    cache = silence_analysis.cache_path(get_session_path(file_id))
+    cached = silence_analysis.read_cache(cache)
+    if cached is not None:
+        return cached
+    _, rate = audio_processor.probe_info(source)
+    result = silence_analysis.analyze_source(source, db, ENVELOPE_FRAME_S, int(rate or 44100))
+    silence_analysis.write_cache(cache, result)
+    return result
+
+
+async def _run_silence_analysis(session: Session) -> dict:
+    db = await get_envelope(session)
+    return await asyncio.to_thread(_compute_silence_analysis, session.id, session.source_audio, db)
+
+
+async def get_silence_analysis(session: Session) -> dict:
+    """Awaitable accessor: in-flight task -> cache on disk -> compute now.  A failed task is
+    dropped so the next request retries; 404 when the recording is removed while waiting."""
+    task = _analysis_tasks.get(session.id)
+    if task is None or (task.done() and (task.cancelled() or task.exception() is not None)):
+        task = asyncio.create_task(_run_silence_analysis(session))
+        _analysis_tasks[session.id] = task
+    try:
+        # shield: a cancelled request must not cancel the shared analysis.
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.cancelled():
+            raise HTTPException(status_code=404, detail="File not found")
+        raise  # the request itself was cancelled
+
+
+@app.get("/api/hum/{file_id}")
+async def get_hum(file_id: str):
+    """Mains-hum detection (50/60 Hz + harmonics) in the file's silent stretches.
+
+    ``{detected: 50|60|null, level_dbfs, prominence_db, harmonics: [Hz...], analyzed_s}``
+    (``analyzed_s`` = audio examined).  Cached in the session dir."""
+    session = session_store.get(file_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    _require_source(session)
+    try:
+        data = await get_silence_analysis(session)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Hum analysis failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Hum analysis failed: {e}")
+    return {**data["hum"], "analyzed_s": data.get("analyzed_s", 0.0)}
 
 
 # Background prep runs for this many files at a time: "Select all" in the import folder must
@@ -1672,6 +1749,8 @@ async def process_file(request: ProcessRequest):
             f"Choose from: {', '.join(OUTPUT_FORMATS.keys())}",
         )
 
+    _resolve_hum(request)  # 422 for a bad hum_freq now, not as a failed job later
+
     if request.track_boundaries:
         session.set_boundaries(list(request.track_boundaries))
     session.set_mappings({m.detected: m.discogs for m in request.track_mapping})
@@ -1701,12 +1780,14 @@ def _wants_album_description(request: ProcessRequest) -> bool:
 def _output_spec(request: ProcessRequest) -> OutputSpec:
     """What the Pipeline should produce for ``request``, with the saved settings applied."""
     rumble, declick = _resolve_cleanup(request)
+    hum = _resolve_hum(request)
     return OutputSpec(
         output_format=request.output_format,
         output_dir=Path(config.default_output_dir),
         flac_compression=config.default_flac_compression,
         rumble_filter=rumble,
         declick=declick,
+        hum_freq=hum,
         bit_depth=config.bit_depth,
         track_numbering=config.track_numbering,
         album_description=_wants_album_description(request),
@@ -1856,6 +1937,8 @@ async def get_config():
         "track_numbering": config.track_numbering,
         "rumble_filter": config.rumble_filter,
         "declick": config.declick,
+        "hum_filter": config.hum_filter,
+        "hum_freq": config.hum_freq,
         "bit_depth": config.bit_depth,
         "album_description": config.album_description,
         "import_dir": str(_import_dir()) if _import_dir() else None,  # read-only
@@ -1868,6 +1951,8 @@ async def get_config():
 @app.put("/api/config")
 async def update_config(updates: ConfigUpdate):
     """Update configuration parameters."""
+    if updates.hum_freq is not None:
+        _check_hum_freq(updates.hum_freq)  # before anything is saved: a bad value changes nothing
     if updates.dismissed_update is not None and (
         len(updates.dismissed_update) > 32 or update_check.parse_version(updates.dismissed_update) is None
     ):
@@ -1892,6 +1977,12 @@ async def update_config(updates: ConfigUpdate):
     if updates.declick is not None:
         config.declick = updates.declick
         config.save_declick(updates.declick)
+    if updates.hum_filter is not None:
+        config.hum_filter = bool(updates.hum_filter)
+        config.save_hum_filter(config.hum_filter)
+    if updates.hum_freq is not None:
+        config.hum_freq = int(updates.hum_freq)
+        config.save_hum_freq(config.hum_freq)
     if updates.bit_depth is not None:
         config.bit_depth = updates.bit_depth
         config.save_bit_depth(updates.bit_depth)

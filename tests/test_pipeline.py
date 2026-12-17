@@ -144,7 +144,7 @@ def test_audio_processing_options_reach_every_extraction(session, tmp_path):
     )
     audio = FakeAudio()
     pipeline.run(session, spec, 99, audio, FakeMetadata(release=FakeRelease(id=99)), lambda event: None)
-    assert audio.extract_kwargs == [{"rumble": True, "declick": "strong", "bit_depth": "24"}] * 2
+    assert audio.extract_kwargs == [{"rumble": True, "declick": "strong", "bit_depth": "24", "hum": 0}] * 2
 
 
 def test_skips_cover_download_when_release_has_no_cover(session, spec):
