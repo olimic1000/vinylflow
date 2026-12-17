@@ -52,25 +52,39 @@ DISCOGS_CONNECT_TIMEOUT_S = 10
 DISCOGS_READ_TIMEOUT_S = 30
 
 
-class TimeoutRequestsFetcher(discogs_client.fetchers.Fetcher):
-    """discogs_client fetcher that gives every request a timeout.
+# Discogs' header authentication: "Authorization: Discogs token=<token>". Used instead of the
+# library's ``?token=`` query parameter, which put the token into every request URL and so into the
+# text of connection errors, logs and the error details the API returns.
+DISCOGS_AUTHORIZATION_FORMAT = "Discogs token={token}"
 
-    discogs_client 2.3.0 calls ``requests.request`` without one, so a stalled Discogs connection would
-    hang the worker thread forever (search, release fetch, lazy attribute fetches, donor lookups).
+
+class TimeoutRequestsFetcher(discogs_client.fetchers.Fetcher):
+    """discogs_client fetcher that gives every request a timeout and sends the token in a header.
+
+    discogs_client 2.3.0 calls ``requests.request`` without a timeout, so a stalled Discogs connection
+    would hang the worker thread forever (search, release fetch, lazy attribute fetches, donor lookups).
     The library has no timeout option, so ``make_discogs_client`` swaps this in for the client's
     private ``_fetcher``.  Re-check both on a discogs_client upgrade.  A timeout raises
     ``requests.exceptions.Timeout``, handled like any other connection failure.
+
+    The token is sent as ``Authorization: Discogs token=<token>``, never as ``?token=`` (which would
+    appear in connection-error text and logs).  A missing or blank token sends no header; surrounding whitespace is stripped.  ``requests``
+    drops the Authorization header when a redirect leaves the host (``rebuild_auth``); that is wanted.
     """
 
     def __init__(self, user_token=None):
         self.user_token = user_token
 
     def fetch(self, client, method, url, data=None, headers=None, json=True):
-        # Same request as the library: its Client uses the token fetcher whenever user_token is not
-        # None (so "" is sent as ?token=), else the plain one; plus the timeout.
-        params = {"token": self.user_token} if self.user_token is not None else None
+        # Copy: the caller's dict (the library's User-Agent / Content-Type) is never modified.
+        request_headers = dict(headers) if headers else {}
+        # Stripped: a pasted token often ends in a newline, and requests refuses such a header value
+        # with an InvalidHeader whose text quotes it (token included).  Tokens contain no spaces.
+        token = (self.user_token or "").strip()
+        if token:
+            request_headers["Authorization"] = DISCOGS_AUTHORIZATION_FORMAT.format(token=token)
         resp = requests.request(
-            method, url, params=params, data=data, headers=headers,
+            method, url, data=data, headers=request_headers or None,
             timeout=(DISCOGS_CONNECT_TIMEOUT_S, DISCOGS_READ_TIMEOUT_S),
         )
         return resp.content, resp.status_code
