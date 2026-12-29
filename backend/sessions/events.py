@@ -17,6 +17,7 @@ class OutputSpec:
     flac_compression: int = 5
     rumble_filter: bool = False
     declick: str = "off"  # off | light | medium | strong
+    hum_freq: int = 0  # mains-hum notch frequency, 50 | 60; 0 = off
     bit_depth: str = "source"  # source | 24 (FLAC/AIFF)
     track_numbering: str = "sequential_disc_per_lp"
     album_description: bool = False  # Wikipedia lead paragraph in the Comment tag

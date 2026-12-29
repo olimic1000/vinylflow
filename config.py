@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from dotenv import load_dotenv
 
-from audio_processor import BIT_DEPTH_SETTINGS, DECLICK_LEVELS
+from audio_processor import BIT_DEPTH_SETTINGS, DECLICK_LEVELS, HUM_FREQS
 
 # Change this constant to flip the default for new installs.
 # "sequential_disc_per_lp" — A+B share disc 1, C+D share disc 2, etc. TRACKNUMBER
@@ -105,6 +105,16 @@ class Config:
         )
         declick = str(json_settings.get("DECLICK") or os.getenv("DECLICK") or "off").lower()
         self.declick = declick if declick in DECLICK_LEVELS else "off"
+        # Hum removal (mains notch), off by default.  The frequency is 50 or 60 Hz; anything
+        # else (or unreadable) means 60.
+        self.hum_filter = self._as_bool(
+            json_settings.get("HUM_FILTER", os.getenv("HUM_FILTER")), False
+        )
+        try:
+            hum_freq = int(json_settings.get("HUM_FREQ") or os.getenv("HUM_FREQ") or 60)
+        except (TypeError, ValueError):
+            hum_freq = 60
+        self.hum_freq = hum_freq if hum_freq in HUM_FREQS else 60
         # FLAC/AIFF sample depth: "source" keeps a 16-bit recording at 16 bits, "24" always writes 24
         bit_depth = str(json_settings.get("BIT_DEPTH") or os.getenv("BIT_DEPTH", "source"))
         self.bit_depth = bit_depth if bit_depth in BIT_DEPTH_SETTINGS else "source"
@@ -255,6 +265,12 @@ class Config:
 
     def save_declick(self, level: str) -> bool:
         return self._write_settings({'DECLICK': level})
+
+    def save_hum_filter(self, enabled: bool) -> bool:
+        return self._write_settings({'HUM_FILTER': bool(enabled)})
+
+    def save_hum_freq(self, freq: int) -> bool:
+        return self._write_settings({'HUM_FREQ': int(freq)})
 
     def save_bit_depth(self, bit_depth: str) -> bool:
         return self._write_settings({'BIT_DEPTH': bit_depth})
