@@ -73,6 +73,7 @@ class Track:
         self.duration = end - start
         self.vinyl_number = None  # Will be set during mapping (e.g., "A1", "B2")
         self.title = None  # Will be set from Discogs
+        self.declick = None  # Optional per-track click-removal override (None = panel setting)
 
     def format_time(self, seconds: float) -> str:
         """Format seconds as MM:SS."""

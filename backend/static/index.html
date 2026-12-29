@@ -250,16 +250,16 @@
            the playing row (which only recolours it) never shifts its cells against the header; the
            wrappers are as wide as the grid, so separators span a sideways-scrolled table.  The separators live here, not in
            an inline style: a string :style would wipe a static style attribute. */
-        .track-head, .track-row { border-left: 4px solid transparent; min-width: 924px; }   /* 920 + border */
+        .track-head, .track-row { border-left: 4px solid transparent; min-width: 1124px; }   /* 1120 + border */
         .track-head { border-bottom: 1px solid #8A8A86; }
         .track-row { border-bottom: 1px solid #F0EFEB; }
         .track-row-playing { border-left-color: #E5A100; background-color: rgba(229, 161, 0, 0.08); }
         .track-grid {
             display: grid;
-            grid-template-columns: 22px 28px minmax(200px, 2fr) 120px 72px 64px 56px 300px;
+            grid-template-columns: 22px 28px minmax(200px, 2fr) 120px 72px 64px 56px 56px 128px 300px;
             gap: 8px;
             align-items: center;
-            min-width: 920px;
+            min-width: 1120px;
         }
         .track-swatch {
             width: 18px;
@@ -1155,6 +1155,10 @@
                 <p x-show="playerNotice" x-cloak role="alert" class="mb-2 text-sm text-primary" x-text="playerNotice"></p>
                 <p x-show="playerInfo" x-cloak class="mb-2 text-sm text-secondary" x-text="playerInfo"></p>
                 <p x-show="!fallbackAudioUrl" class="text-sm text-muted">💡 Tip: Drag the colored regions to adjust track boundaries, or right-click to add splits. Zoom with ⌘ + scroll wheel (Ctrl on Windows and Linux) or by pinching on a trackpad.<span x-show="expectedBoundaries.length > 0" x-cloak> Dashed red lines mark where the Discogs lengths expect each break.</span></p>
+                <p x-show="clickLegendVisible()" x-cloak class="mt-1 text-xs text-muted flex items-center gap-2" data-testid="click-legend">
+                    <span class="inline-block w-3 h-1.5" style="background-color: rgba(217, 64, 50, 0.9);"></span>
+                    <span x-text="clickLegendText()"></span>
+                </p>
             </div>
         </div>
 
@@ -1169,6 +1173,11 @@
                                 Tracks (<span x-text="activeTrackCount"></span> of <span x-text="detectedTracks.length"></span> active)
                             </h3>
                             <div class="flex flex-wrap items-center gap-2">
+                                <span x-show="clickScanNote()" x-cloak class="text-xs text-muted" x-text="clickScanNote()"></span>
+                                <button @click="scanClicks()" :disabled="clickScanRunning() || !currentFileId" data-testid="scan-clicks"
+                                        class="track-btn px-3 py-1.5 text-sm"
+                                        :title="declick === 'off' ? 'Finds clicks and pops (scans at Medium because click removal is off)' : 'Finds clicks and pops at the current click removal strength'"
+                                        x-text="clickScanButtonText()"></button>
                                 <button x-show="selectedRelease" @click="reverseMapping()" :disabled="analyzing || currentFileExporting" class="track-btn px-3 py-1.5 text-sm" title="Reverse the Discogs mapping order">↕️ Reverse</button>
                                 <button x-show="selectedRelease" @click="snapToDiscogs()" :disabled="analyzing || currentFileExporting || targetTracks.length < 1"
                                         class="play-btn px-3 py-1.5 btn-primary rounded-lg text-sm font-semibold" title="Place boundaries using the Discogs track lengths">🧲 Snap to Discogs</button>
@@ -1215,6 +1224,8 @@
                                 <div class="text-right" title="Track length. Type a length (m:ss) to set the end from the start">Length</div>
                                 <div class="text-right">Discogs</div>
                                 <div class="text-right" title="Detected length minus Discogs length">Δ</div>
+                                <div class="text-right" title="Detected clicks per track (use Scan for clicks)">Clicks</div>
+                                <div title="Click removal strength for this track">Declick</div>
                                 <div></div>
                             </div>
                             </div>
@@ -1243,6 +1254,16 @@
                                         </div>
                                         <div class="text-right text-secondary" :class="{ 'opacity-50': track.ignored }" x-text="discogsLength(idx) !== null ? formatDuration(discogsLength(idx)) : '—'"></div>
                                         <div class="text-right font-semibold" :class="{ 'opacity-50': track.ignored }" :style="`color: ${deltaColor(trackDelta(track, idx))}`" x-text="deltaText(trackDelta(track, idx))"></div>
+                                        <div class="text-right text-secondary" :class="{ 'opacity-50': track.ignored }" :title="clickTooltip(track)" data-testid="click-count" x-text="clickCountText(track)"></div>
+                                        <div :class="{ 'opacity-50': track.ignored }">
+                                            <select @change="setTrackDeclick(idx, $event.target.value)" :disabled="track.ignored || analyzing || currentFileExporting" aria-label="Click removal for this track"
+                                                    class="track-field w-full min-w-0 px-1 py-1 border focus-primary rounded-md text-xs" style="border-color: #8A8A86;">
+                                                <option value="" :selected="!track.declick" x-text="declickDefaultLabel()"></option>
+                                                <template x-for="level in declickLevels" :key="level.id">
+                                                    <option :value="level.id" :selected="track.declick === level.id" x-text="level.label"></option>
+                                                </template>
+                                            </select>
+                                        </div>
                                         <div class="flex gap-1.5 justify-end">
                                             <button @click="auditionCut(idx, 'start')" :disabled="!playerReady" class="track-btn" title="Hear the start cut" aria-label="Hear the start cut">⇤</button>
                                             <button @click="auditionCut(idx, 'end')" :disabled="!playerReady" class="track-btn" title="Hear the end cut" aria-label="Hear the end cut">⇥</button>
