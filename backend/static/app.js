@@ -197,6 +197,48 @@ const PEAK_SCALE_PERCENTILE = 0.999;
 // ~0 percentile, which would stretch its few real peaks into a solid block.
 const PEAK_SCALE_FLOOR_FRACTION = 1 / 8;
 
+// ---- Click detection helpers (pure; exposed on the app object for tests) ----
+
+/** Number of sorted click times t with start <= t < end (binary search). */
+function countClicksInRange(times, start, end) {
+    if (!Array.isArray(times) || !(end > start)) return 0;
+    const lowerBound = (x) => {
+        let lo = 0, hi = times.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (times[mid] < x) lo = mid + 1; else hi = mid;
+        }
+        return lo;
+    };
+    return lowerBound(end) - lowerBound(start);
+}
+
+/**
+ * Bin click times into `bins` equal columns over [0, duration].
+ * Returns an array of counts; times outside the range are ignored.
+ */
+function clickDensityBins(times, duration, bins) {
+    const n = Math.max(0, Math.floor(bins) || 0);
+    const out = new Array(n).fill(0);
+    if (!n || !(duration > 0) || !Array.isArray(times)) return out;
+    for (const t of times) {
+        if (!(t >= 0 && t <= duration)) continue;
+        out[Math.min(n - 1, Math.floor((t / duration) * n))]++;
+    }
+    return out;
+}
+
+/** Tick opacity for a bin: faint for a lone click, solid once 4+ share a column. */
+function clickTickAlpha(count) {
+    return count > 0 ? 0.3 + 0.7 * Math.min(1, count / 4) : 0;
+}
+
+// Density strip: a thin canvas overlaid on the bottom of the waveform wrapper.
+const CLICK_STRIP_HEIGHT = 6;
+const CLICK_STRIP_MAX_PX = 16384;   // browsers cap canvas width (~32k); CSS stretches it
+const CLICK_STRIP_COLOR = '217, 64, 50';
+const CLICK_POLL_INTERVAL_MS = 2000;   // scan status poll while running (WebSocket progress may be missed)
+
 // A failed preview that the server is still preparing is polled this often, for at most this long
 // (the encode of even a long album takes well under it), before the notice is left as it is.
 const PREVIEW_POLL_INTERVAL_MS = 3000;
@@ -312,6 +354,13 @@ function vinylApp() {
         // How the focused element got its focus.  Changes on every pointerdown and is read by no
         // template, so it lives in a markRaw holder: no reactive writes, no re-render.
         _pointerFocus: markRaw({ pending: false, byPointer: false, lastFocusIn: null, lastFocused: null }),
+        // Click detection: per file id ->
+        // { strength, requested, status: 'running'|'done'|'error', progress, times, scannedAt }
+        clickScans: {},
+        _clickPollTimers: {},
+        _clickCanvas: null,
+        _clickWrapper: null,
+
         waveform: null,
         waveformLoading: false,
         previewPollIntervalMs: PREVIEW_POLL_INTERVAL_MS,   // instance fields so tests can shorten them
@@ -414,6 +463,7 @@ function vinylApp() {
         toasts: [],
         _toastSeq: 0,
         _toastTimers: {},
+        _gapToastId: null,     // the current "Leave a gap" offer (offerGapAfterFollow)
         pendingRemovals: {},   // fileId -> { file, order, wasCurrent, snapshot, search, committed, toastId }
 
         // Config
@@ -596,6 +646,11 @@ function vinylApp() {
                 case 'scan_complete':
                     this.applyScan(data.file_id, data);
                     this.fetchHum(data.file_id);   // envelope ready: look for hum in the silent stretches
+                    break;
+
+                case 'click_scan_progress':
+                case 'click_scan_complete':
+                    this.onClickScanMessage(data);
                     break;
 
                 case 'progress':
@@ -813,6 +868,284 @@ function vinylApp() {
             if (level === this.declick) return;
             this.declick = level;
             this.saveExportDefault({ declick: level });
+            // A scan on screen follows the panel strength ("off" scans at medium).
+            const scan = this.clickScans[this.currentFileId];
+            if (scan && !this.clickScanMatchesPanel(scan)) this.scanClicks();
+        },
+
+        // ---- Click detection: scan, per-track counts, density strip --------------
+
+        /** Pure helpers, also reachable from the Alpine object (and tests) */
+        countClicksInRange(times, start, end) { return countClicksInRange(times, start, end); },
+        clickDensityBins(times, duration, bins) { return clickDensityBins(times, duration, bins); },
+        clickTickAlpha(count) { return clickTickAlpha(count); },
+
+        /** Strength a scan runs at: the panel's, or Medium when the panel is Off */
+        clickScanStrength() {
+            return this.declick === 'off' ? 'medium' : this.declick;
+        },
+
+        /**
+         * True when `scan` answers the panel's strength. Compared by the strength the panel ASKED
+         * for (`requested`), never by the one the server ran: above 48 kHz Medium and Strong run as
+         * Light (`effective_declick`), so `scan.strength` can differ from the panel for good and
+         * comparing it would re-scan forever. Off and Medium share one scan, as on the server.
+         */
+        clickScanMatchesPanel(scan) {
+            const asked = scan.requested !== undefined ? scan.requested : scan.strength;
+            return (asked === 'off' ? 'medium' : asked) === this.clickScanStrength();
+        },
+
+        /** Effective click-removal strength of a track: its override, else the panel's */
+        trackEffectiveDeclick(track) {
+            return track && track.declick ? this.normDeclick(track.declick) : this.declick;
+        },
+
+        /** Label of the "Default" option in the per-track dropdown */
+        declickDefaultLabel() {
+            const lvl = this.declickLevels.find(l => l.id === this.declick);
+            return `Default (${lvl ? lvl.label : 'Off'})`;
+        },
+
+        /** Set (or with '' clear) a track's own click-removal strength; refused while detecting or exporting */
+        setTrackDeclick(idx, value) {
+            if (this.analyzing || this.currentFileExporting) return;
+            const t = this.detectedTracks[idx];
+            if (!t) return;
+            t.declick = value ? this.normDeclick(value) : null;
+        },
+
+        clickScanFor(fileId) { return this.clickScans[fileId || this.currentFileId] || null; },
+
+        clickScanRunning() {
+            const s = this.clickScanFor();
+            return !!(s && s.status === 'running');
+        },
+
+        /** True once the current file has click times (a re-scan keeps showing the previous ones) */
+        hasClickScan() {
+            const s = this.clickScanFor();
+            return !!(s && Array.isArray(s.times));
+        },
+
+        clickScanButtonText() {
+            const s = this.clickScanFor();
+            if (s && s.status === 'running') return `Scanning for clicks… ${Math.round((s.progress || 0) * 100)}%`;
+            return this.hasClickScan() ? 'Rescan for clicks' : 'Scan for clicks';
+        },
+
+        /** One line under the Tracks header: what the scan used / found */
+        clickScanNote() {
+            const s = this.clickScanFor();
+            if (!s) return '';
+            if (s.status === 'error') return `Click scan failed: ${s.error || 'unknown error'}`;
+            if (s.status !== 'done') return '';
+            const n = s.times.length;
+            const clicks = `${n} click${n === 1 ? '' : 's'} found`;
+            // `s.strength` is what the scan really ran at (Medium and Strong run as Light above 48 kHz)
+            if (s.requested === 'off') {
+                const level = this.declickLevels.find(l => l.id === s.strength);
+                return `${clicks} (scanned at ${level ? level.label : s.strength}; click removal is off)`;
+            }
+            return `${clicks} at ${s.strength}`;
+        },
+
+        /** Clicks inside the track's current [start, end); null before a scan */
+        trackClicks(track) {
+            if (!this.hasClickScan() || !track) return null;
+            return countClicksInRange(this.clickScanFor().times, track.start, track.end);
+        },
+
+        clickCountText(track) {
+            const n = this.trackClicks(track);
+            return n === null ? '—' : String(n);
+        },
+
+        clickTooltip(track) {
+            const n = this.trackClicks(track);
+            if (n === null) return 'Not scanned yet. Use "Scan for clicks".';
+            const minutes = (track.end - track.start) / 60;
+            const perMin = minutes > 0 ? (n / minutes).toFixed(1) : '0.0';
+            return `${n} click${n === 1 ? '' : 's'} (${perMin} per minute) — detected at ${this.clickScanFor().strength}`;
+        },
+
+        clickLegendVisible() { return this.hasClickScan() && !!this.waveform; },
+
+        clickLegendText() {
+            const s = this.clickScanFor();
+            return s ? `Red ticks: detected clicks (${s.strength})` : '';
+        },
+
+        /** Start a scan for the current file at the panel's strength (button / strength change) */
+        async scanClicks(fileId) {
+            fileId = fileId || this.currentFileId;
+            if (!fileId) return;
+            const prev = this.clickScans[fileId];
+            try {
+                const res = await fetch(`/api/clicks/${fileId}`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ declick: this.declick }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || `Scan failed (${res.status})`);
+                this.applyClickResponse(fileId, data, prev);
+            } catch (err) {
+                this.clickScans = { ...this.clickScans, [fileId]: {
+                    ...(prev || {}), status: 'error', progress: 0, error: (err && err.message) || 'Scan failed',
+                    times: prev && prev.times ? prev.times : null } };
+                this.notifyError('Click scan failed', err);
+            }
+        },
+
+        /** Silently pick up a scan cached on the server (e.g. after reselecting a file) */
+        async loadCachedClicks(fileId) {
+            if (!fileId || this.clickScans[fileId]) return;
+            try {
+                const res = await fetch(`/api/clicks/${fileId}?declick=${encodeURIComponent(this.declick)}`);
+                if (!res.ok) return;
+                const data = await res.json();
+                if (data.status === 'done' || data.status === 'running') this.applyClickResponse(fileId, data, null);
+            } catch (err) {
+                console.warn('Click scan state unavailable:', err);
+            }
+        },
+
+        /** Merge a POST/GET /api/clicks response into the per-file state */
+        applyClickResponse(fileId, data, prev) {
+            prev = prev || this.clickScans[fileId] || null;
+            if (data.status === 'done') {
+                this.stopClickPoll(fileId);
+                this.clickScans = { ...this.clickScans, [fileId]: {
+                    strength: data.strength, requested: data.requested, status: 'done', progress: 1,
+                    times: data.times || [], scannedAt: data.scanned_at || null } };
+                if (fileId === this.currentFileId) this.refreshClickStrip();
+            } else if (data.status === 'running' || data.status === 'none') {
+                // keep the previous result visible while a re-scan runs
+                this.clickScans = { ...this.clickScans, [fileId]: {
+                    strength: data.strength, requested: data.requested, status: 'running',
+                    progress: data.progress || 0,
+                    times: prev && prev.times ? prev.times : null, scannedAt: prev ? prev.scannedAt : null } };
+                this.startClickPoll(fileId);
+            } else if (data.status === 'error') {
+                this.stopClickPoll(fileId);
+                this.clickScans = { ...this.clickScans, [fileId]: {
+                    ...(prev || {}), strength: data.strength, requested: data.requested, status: 'error',
+                    progress: 0, error: data.error || 'Scan failed' } };
+                this.notify(`Click scan failed: ${data.error || 'unknown error'}`, { type: 'error' });
+            }
+        },
+
+        /** WebSocket click_scan_progress / click_scan_complete */
+        onClickScanMessage(data) {
+            const s = this.clickScans[data.file_id];
+            if (!s || s.strength !== data.strength) return;
+            if (data.type === 'click_scan_progress') {
+                if (s.status === 'running') {
+                    this.clickScans = { ...this.clickScans, [data.file_id]: { ...s, progress: data.progress || 0 } };
+                }
+            } else if (data.error) {
+                this.applyClickResponse(data.file_id, { status: 'error', strength: s.strength,
+                    requested: s.requested, error: data.error }, s);
+            } else {
+                this.fetchClickResult(data.file_id);
+            }
+        },
+
+        async fetchClickResult(fileId) {
+            const s = this.clickScans[fileId];
+            try {
+                const res = await fetch(`/api/clicks/${fileId}?declick=${encodeURIComponent(s ? s.requested : this.declick)}`);
+                if (res.status === 404) {
+                    // The recording was removed meanwhile: nothing left to poll for
+                    this.stopClickPoll(fileId);
+                    const { [fileId]: _gone, ...rest } = this.clickScans;
+                    this.clickScans = rest;
+                    return;
+                }
+                if (!res.ok) return;
+                this.applyClickResponse(fileId, await res.json(), s);
+            } catch (err) {
+                console.warn('Click scan result unavailable:', err);
+            }
+        },
+
+        /** Polling fallback in case the WebSocket drops mid-scan */
+        startClickPoll(fileId) {
+            if (this._clickPollTimers[fileId]) return;
+            this._clickPollTimers[fileId] = setInterval(() => {
+                const s = this.clickScans[fileId];
+                if (!s || s.status !== 'running') { this.stopClickPoll(fileId); return; }
+                this.fetchClickResult(fileId);
+            }, CLICK_POLL_INTERVAL_MS);
+        },
+
+        stopClickPoll(fileId) {
+            if (this._clickPollTimers[fileId]) {
+                clearInterval(this._clickPollTimers[fileId]);
+                delete this._clickPollTimers[fileId];
+            }
+        },
+
+        /** Create the density canvas on the waveform wrapper if needed; returns it or null */
+        ensureClickStrip() {
+            if (!this.waveform || typeof this.waveform.getWrapper !== 'function') return null;
+            const wrapper = this.waveform.getWrapper();
+            if (!wrapper) return null;
+            if (this._clickCanvas && this._clickWrapper === wrapper) return this._clickCanvas;
+            this.removeClickStrip();
+            const canvas = document.createElement('canvas');
+            canvas.className = 'click-density-strip';
+            canvas.setAttribute('aria-hidden', 'true');
+            Object.assign(canvas.style, {
+                // top 'auto': WaveSurfer's shadow-root CSS gives every canvas `top: 0`, which beats `bottom: 0`
+                // when the height is fixed and would draw the strip at the top of the waveform
+                position: 'absolute', left: '0', top: 'auto', bottom: '0', width: '100%',
+                height: `${CLICK_STRIP_HEIGHT}px`, pointerEvents: 'none', zIndex: '9'
+            });
+            wrapper.appendChild(canvas);
+            this._clickCanvas = canvas;
+            this._clickWrapper = wrapper;
+            return canvas;
+        },
+
+        /** (Re)draw the strip from the current file's click times; hides it when there are none */
+        refreshClickStrip() {
+            const times = this.hasClickScan() ? this.clickScanFor().times : null;
+            if (!times || !times.length || !this.waveform) {
+                if (this._clickCanvas) this.drawClickStrip(this._clickCanvas, [], 0, 0);
+                return;
+            }
+            const canvas = this.ensureClickStrip();
+            if (!canvas) return;
+            const wrapper = this._clickWrapper;
+            const width = Math.floor(wrapper.scrollWidth || wrapper.clientWidth || 0);
+            this.drawClickStrip(canvas, times, this.waveform.getDuration(), width);
+        },
+
+        drawClickStrip(canvas, times, duration, widthPx) {
+            const w = Math.max(0, Math.min(Math.floor(widthPx), CLICK_STRIP_MAX_PX));
+            canvas.width = w || 1;
+            canvas.height = CLICK_STRIP_HEIGHT;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            ctx.clearRect(0, 0, canvas.width, CLICK_STRIP_HEIGHT);
+            if (!w || !times.length) return;
+            const bins = clickDensityBins(times, duration, w);
+            for (let x = 0; x < bins.length; x++) {
+                if (!bins[x]) continue;
+                ctx.fillStyle = `rgba(${CLICK_STRIP_COLOR}, ${clickTickAlpha(bins[x]).toFixed(2)})`;
+                ctx.fillRect(x, 0, 2, CLICK_STRIP_HEIGHT);
+            }
+        },
+
+        removeClickStrip() {
+            const canvas = this._clickCanvas;
+            if (canvas) {
+                if (typeof canvas.remove === 'function') canvas.remove();
+                else if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+            }
+            this._clickCanvas = null;
+            this._clickWrapper = null;
         },
 
         // ---- Hum removal ----------------------------------------------------
@@ -1537,6 +1870,7 @@ function vinylApp() {
             } else if (this.currentFile) {
                 this.fetchHum(fileId);   // scan already done: no scan_complete will announce it
             }
+            this.loadCachedClicks(fileId);
             this.clearEditState();
             this.resetSearchResults();
             this._pendingPickId = null;
@@ -3590,7 +3924,8 @@ function vinylApp() {
          * Move track idx to [start, end].  Cuts that touch (guided detection makes them contiguous)
          * move together: a next track that started at the old end follows the new end, a previous
          * track that ended at the old start follows the new start, so no stretch of audio is left
-         * in no file.  A real gap stays a gap (a leftward end move makes it bigger); neighbours are
+         * in no file; when a neighbour followed a shrinking edge, an info toast offers to leave a gap
+         * instead (offerGapAfterFollow).  A real gap stays a gap (a leftward end move makes it bigger); neighbours are
          * otherwise only pushed when the regions would overlap.  Every track keeps at least
          * MIN_TRACK_LENGTH (a neighbour that is already shorter stops the edit at its cut), a
          * whole-region move keeps its length and shifts at the recording's end or a neighbour.
@@ -3647,6 +3982,17 @@ function vinylApp() {
             const startChanged = Math.abs(start - track.start) > EPS;
             if (!endChanged && !startChanged) return false;
 
+            // A neighbour that followed a shrinking edge (rather than being pushed by an overlap) could
+            // have been meant as a gap: offered afterwards.  Edges move one at a time or a whole region
+            // shifts one way, so at most one neighbour follows.
+            let followed = null;
+            if (next && nextFollows && end < next.start - EPS) {
+                followed = { neighbour: next, edge: 'start', before: next.start };
+            }
+            if (prev && prevFollows && start > prev.end + EPS) {
+                followed = { neighbour: prev, edge: 'end', before: prev.end };
+            }
+
             track.start = start;
             track.end = end;
             track.duration = end - start;
@@ -3659,7 +4005,51 @@ function vinylApp() {
                 prev.duration = prev.end - prev.start;
             }
             this.markEdited();
+            this.offerGapAfterFollow(track, followed);
             return true;
+        },
+
+        /**
+         * After a touching neighbour followed a cut (applyTrackBounds), an info toast offers
+         * "Leave a gap", which puts the neighbour's cut back: the only way to separate tracks whose
+         * cuts touch.  A newer offer replaces the older one (toasts with an action are never
+         * evicted).  The toast outlives the edit, so the action does nothing once another recording
+         * is open, this one is locked, the tracks were replaced, either cut moved since, or the
+         * neighbour would drop under MIN_TRACK_LENGTH.
+         */
+        offerGapAfterFollow(track, followed) {
+            if (this._gapToastId) this.dismissToast(this._gapToastId);
+            this._gapToastId = null;
+            if (!followed) return;
+            const { neighbour, edge, before } = followed;
+            const fileId = this.currentFileId;
+            const trackStart = track.start;
+            const trackEnd = track.end;
+            const followedTo = neighbour[edge];
+            const moved = (value, expected) => Math.abs(value - expected) > 1e-6;
+            const verb = edge === 'start' ? 'starts' : 'ends';
+            this._gapToastId = this.notify(
+                `Track ${neighbour.number} now ${verb} at ${this.formatTime(followedTo)} too: touching cuts move together.`,
+                {
+                    type: 'info',
+                    timeout: 8000,
+                    action: {
+                        label: 'Leave a gap',
+                        fn: () => {
+                            this._gapToastId = null;
+                            if (this.currentFileId !== fileId || this.currentFileExporting) return;
+                            if (!this.detectedTracks.includes(track) || !this.detectedTracks.includes(neighbour)) return;
+                            if (moved(track.start, trackStart) || moved(track.end, trackEnd) || moved(neighbour[edge], followedTo)) return;
+                            const restored = edge === 'start' ? neighbour.end - before : before - neighbour.start;
+                            if (restored < MIN_TRACK_LENGTH - 1e-6) return;
+                            neighbour[edge] = before;
+                            neighbour.duration = neighbour.end - neighbour.start;
+                            this.markEdited();
+                            this.syncRegion(neighbour);
+                        },
+                    },
+                },
+            );
         },
 
         /** Push a track's values onto its waveform region */
@@ -3757,6 +4147,10 @@ function vinylApp() {
                 this.waveform.on('pause', () => { this.isPlaying = false; this.cancelAudition(); });
                 this.waveform.on('finish', () => { this.isPlaying = false; this.cancelAudition(); });
                 this.waveform.on('timeupdate', (time) => this.onPlayerTime(time));
+                // Keep the click density strip in step with zoom / resize / first render
+                for (const ev of ['zoom', 'redraw', 'ready']) {
+                    this.waveform.on(ev, () => this.refreshClickStrip());
+                }
                 // A click or drag on the waveform itself seeks (and abandons any audition)
                 this.waveform.on('interaction', (time) => {
                     this.cancelAudition();
@@ -4960,6 +5354,7 @@ function vinylApp() {
 
         destroyWaveform() {
             this.waveformLoading = false;   // an in-flight initWaveform returns silently once stale
+            this.removeClickStrip();
             if (this.waveform) {
                 this.waveform.destroy();
                 this.waveform = null;
@@ -5010,7 +5405,8 @@ function vinylApp() {
                 number: track.number,
                 start: track.start,
                 end: track.end,
-                duration: track.duration
+                duration: track.duration,
+                declick: track.declick || undefined   // per-track click removal; absent = the panel's strength
             }));
 
             // Marked before the request: removeFile checks the file's own status, and another

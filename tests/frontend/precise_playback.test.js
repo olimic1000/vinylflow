@@ -383,7 +383,9 @@ const decodeError = wave => mediaError(wave, 3);
     releaseJson({ peaks: [0.1], duration: 120 });
     await init;
     assert.strictEqual(wave.loads.length, 0, 'a switched file loads nothing');
-    assert.strictEqual(wave.handlers.ready, undefined, 'and binds no ready handler');
+    // (the click strip's refresh also listens to 'ready' now, so the check is that the ready work binds nothing)
+    app.refreshClickStrip = () => {}; wave.handlers.ready?.();
+    assert.deepStrictEqual(wave.container.added, [], 'and binds no ready handler');
 
     // ---- a failure of the first load after the fallback took over is not a second error ----
     let rejectFirstLoad; notified = [];

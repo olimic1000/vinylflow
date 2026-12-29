@@ -47,6 +47,12 @@ screenshots to `$OUT`, ends with `PASS` or `FAIL <reason>`, and exits 1 on failu
 - `release_by_id.mjs`: the exact-pressing field. A master link is explained and selects nothing; a
   release link selects that release and places 3 tracks.
 
+- `click_density.mjs`: the click scan. Needs a recording with clicks (three 40 s `tests/click_synth.py`
+  segments with 3 s silences, written with numpy in the app image; a plain tone recording has none).
+  Clicks `Scan for clicks`, expects the density canvas drawn along the waveform's bottom edge,
+  non-zero per-track counts, and a per-track strength chosen in the table to appear in the
+  `/api/process` request (read from a stubbed `fetch`; nothing is exported). Use a fresh container per
+  run to also see the empty state: a scan is cached in the session dir.
 - `hum_hint.mjs`: the hum hint. Needs its own recording (the script imports everything in the import
   folder, so start a separate container whose `/import` holds only this file; the `docker run` above
   with `-v "$OUT/incoming:/import:ro"` pointing at the folder made here): 98 s of three tones
