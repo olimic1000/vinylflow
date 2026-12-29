@@ -28,11 +28,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg
+      # Homebrew stopped shipping prebuilt ffmpeg for Intel Macs: `brew install ffmpeg` compiled
+      # everything for 100 minutes and then failed. imageio-ffmpeg's x86_64 wheel carries a
+      # self-contained ffmpeg (system frameworks only, macOS 10.13+). Pinned by version and hash;
+      # VinylFlow.spec bundles VINYLFLOW_BUILD_FFMPEG.
+      - name: Get FFmpeg
         run: |
-          brew install ffmpeg
-          ffmpeg -version
-          file "$(which ffmpeg)"
+          echo "imageio-ffmpeg==0.8.2 --hash=sha256:f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5" > "$RUNNER_TEMP/ffmpeg-req.txt"
+          pip download --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/ffmpeg-req.txt" -d "$RUNNER_TEMP/wheel"
+          unzip -q "$RUNNER_TEMP"/wheel/*.whl -d "$RUNNER_TEMP/wheel"
+          mkdir -p "$RUNNER_TEMP/ffmpeg"
+          cp "$RUNNER_TEMP"/wheel/imageio_ffmpeg/binaries/ffmpeg-macos-x86_64-* "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          chmod +x "$RUNNER_TEMP/ffmpeg/ffmpeg"
+          file "$RUNNER_TEMP/ffmpeg/ffmpeg" | grep -q x86_64
+          "$RUNNER_TEMP/ffmpeg/ffmpeg" -version
+          echo "VINYLFLOW_BUILD_FFMPEG=$RUNNER_TEMP/ffmpeg/ffmpeg" >> "$GITHUB_ENV"
 
       - name: Install Python dependencies
         run: |
@@ -54,6 +64,14 @@ jobs:
         run: |
           file dist/VinylFlow.app/Contents/MacOS/VinylFlow
           file dist/VinylFlow.app/Contents/MacOS/VinylFlow | grep -q x86_64
+
+      - name: Test the bundled ffmpeg
+        run: |
+          FF=dist/VinylFlow.app/Contents/Frameworks/ffmpeg_bin/ffmpeg
+          env -i "$FF" -v error -y -f lavfi -i "sine=frequency=440:duration=3" -ac 2 -ar 96000 -c:a pcm_s24le smoke.wav
+          env -i "$FF" -v error -y -i smoke.wav -af "aformat=sample_fmts=dblp,highpass=f=15,bandreject=f=60:width_type=q:w=20,adeclick" -c:a flac smoke.flac
+          env -i "$FF" -v error -y -i smoke.wav -c:a libmp3lame -b:a 320k smoke.mp3
+          rm smoke.wav smoke.flac smoke.mp3
 
       - name: Package unsigned macOS Intel app
         run: |
