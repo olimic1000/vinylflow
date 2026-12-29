@@ -58,27 +58,70 @@ def test_client_uses_the_timeout_fetcher_and_passes_the_request_through(monkeypa
     assert isinstance(client._fetcher, TimeoutRequestsFetcher)
     content, status = client._fetcher.fetch(client, "POST", "https://x/y", data="d", headers={"h": "1"})
     assert (json.loads(content), status) == ({"ok": 1}, 201)
+    # The token travels in the Authorization header, never in params or the URL (it would leak into
+    # connection-error text and logs). Changed from asserting params={"token": ...}: requirement changed.
     assert recorder.calls == [(
         "POST", "https://x/y",
-        {"params": {"token": "tok"}, "data": "d", "headers": {"h": "1"}, "timeout": EXPECTED_TIMEOUT},
+        {"data": "d", "headers": {"h": "1", "Authorization": "Discogs token=tok"}, "timeout": EXPECTED_TIMEOUT},
     )]
 
 
-def test_no_token_sends_no_params_but_keeps_the_timeout(monkeypatch):
+def test_token_goes_in_the_authorization_header_only(monkeypatch):
     recorder = patch_requests(monkeypatch, response=FakeResponse({}))
-    client = make_discogs_client("ua", None)
+    client = make_discogs_client("ua", "secret")
     client._fetcher.fetch(client, "GET", "https://x/y")
-    (_, _, kwargs), = recorder.calls
-    assert kwargs["params"] is None and kwargs["timeout"] == EXPECTED_TIMEOUT
+    (_, url, kwargs), = recorder.calls
+    assert kwargs["headers"]["Authorization"] == "Discogs token=secret"
+    assert "params" not in kwargs and "secret" not in url
 
 
-def test_empty_token_is_sent_like_the_library_does(monkeypatch):
-    # discogs_client picks its token fetcher whenever user_token is not None, so "" goes out as ?token=
+def test_caller_headers_are_kept_and_never_mutated(monkeypatch):
     recorder = patch_requests(monkeypatch, response=FakeResponse({}))
-    client = make_discogs_client("ua", "")
+    client = make_discogs_client("ua", "tok")
+    caller_headers = {"User-Agent": "ua", "Content-Type": "application/json"}
+    client._fetcher.fetch(client, "GET", "https://x/y", headers=caller_headers)
+    assert caller_headers == {"User-Agent": "ua", "Content-Type": "application/json"}
+    (_, _, kwargs), = recorder.calls
+    assert kwargs["headers"] == {**caller_headers, "Authorization": "Discogs token=tok"}
+
+
+@pytest.mark.parametrize("pasted", ["secret\n", " secret ", "\tsecret\r\n"])
+def test_surrounding_whitespace_is_stripped_from_the_header_token(monkeypatch, pasted):
+    """A pasted token often ends in a newline.  In a header, requests refuses it with an
+    InvalidHeader whose text quotes the value (token included), so strip it; tokens have no spaces."""
+    recorder = patch_requests(monkeypatch, response=FakeResponse({}))
+    client = make_discogs_client("ua", pasted)
     client._fetcher.fetch(client, "GET", "https://x/y")
     (_, _, kwargs), = recorder.calls
-    assert kwargs["params"] == {"token": ""} and kwargs["timeout"] == EXPECTED_TIMEOUT
+    assert kwargs["headers"]["Authorization"] == "Discogs token=secret"
+    requests.Request("GET", "https://x/y", headers=kwargs["headers"]).prepare()
+
+
+@pytest.mark.parametrize("token", [None, "", "   "])
+def test_no_usable_token_sends_no_authorization_header(monkeypatch, token):
+    recorder = patch_requests(monkeypatch, response=FakeResponse({}))
+    client = make_discogs_client("ua", token)
+    client._fetcher.fetch(client, "GET", "https://x/y", headers={"h": "1"})
+    (_, _, kwargs), = recorder.calls
+    assert kwargs["headers"] == {"h": "1"} and "params" not in kwargs
+    assert kwargs["timeout"] == EXPECTED_TIMEOUT
+    client._fetcher.fetch(client, "GET", "https://x/y")
+    assert "Authorization" not in (recorder.calls[1][2]["headers"] or {})
+
+
+def refusing_request_with_full_url(method, url, **kwargs):
+    """Fake ``requests.request`` that fails like the real one: the error text names the full URL,
+    query string included (urllib3 puts it in "Max retries exceeded with url: ...")."""
+    full_url = requests.Request(method, url, params=kwargs.get("params")).prepare().url
+    raise requests.exceptions.ConnectionError(f"Max retries exceeded with url: {full_url}")
+
+
+def test_connection_error_text_does_not_contain_the_token(monkeypatch):
+    monkeypatch.setattr(mh.requests, "request", refusing_request_with_full_url)
+    with pytest.raises(requests.exceptions.ConnectionError) as excinfo:
+        MetadataHandler("topsecret", "ua").search_basic("q")
+    assert "topsecret" not in str(excinfo.value)
+    assert "Max retries exceeded" in str(excinfo.value)
 
 
 def test_handler_and_reinitialize_both_install_the_fetcher():
@@ -183,3 +226,12 @@ def test_setup_token_check_success_path_is_unchanged(monkeypatch):
     with TestClient(api.app) as client:
         response = client.post("/api/setup/discogs-token", json={"token": "tok", "user_agent": "ua"})
     assert response.status_code == 200
+
+
+def test_setup_token_400_detail_does_not_contain_the_token(monkeypatch):
+    monkeypatch.setattr(mh.requests, "request", refusing_request_with_full_url)
+    with TestClient(api.app) as client:
+        response = client.post("/api/setup/discogs-token", json={"token": "topsecret", "user_agent": "ua"})
+    assert response.status_code == 400
+    assert "Invalid Discogs token" in response.json()["detail"]
+    assert "topsecret" not in response.json()["detail"]
