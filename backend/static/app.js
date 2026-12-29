@@ -43,12 +43,14 @@ let globalListenersBound = false;
 // object: Alpine proxies objects, and a proxied Promise throws on `.then`.
 let exportDefaultSaveChain = Promise.resolve();
 // Settings fields saveExportDefault mirrors from the server's reply into `config`.
-const EXPORT_DEFAULT_CONFIG_FIELDS = ['rumble_filter', 'declick', 'hum_filter', 'hum_freq'];
+const EXPORT_DEFAULT_CONFIG_FIELDS = ['rumble_filter', 'declick', 'hum_filter', 'hum_freq', 'album_gain', 'replaygain'];
 // The hum notch covers the fundamental and this many harmonics (audio_processor.HUM_HARMONICS).
 const HUM_NOTCH_HARMONICS = 6;
 // Where the player volume (0-1) is remembered between sessions
 // The server refuses an imported source that vanished (410) or changed since its import (409)
 const SOURCE_REFUSED_STATUSES = new Set([409, 410]);
+// Export progress messages with this prefix are problems the export survived (a skipped step).
+const PROGRESS_WARNING_PREFIX = 'Warning:';
 const PLAYER_VOLUME_STORAGE_KEY = 'vinylflow.playerVolume.v1';
 const DEFAULT_PLAYER_VOLUME = 1;
 // A dragged region that ends further than this from the requested edge was clamped (seconds)
@@ -437,6 +439,7 @@ function vinylApp() {
         isProcessing: false,
         processingProgress: 0,
         processingMessage: '',
+        _progressWarnings: {},   // fileId -> { runId, seen: Set of warning messages already toasted for that export run }
         successMessage: '',
         currentJobId: null,
         processPollTimer: null,
@@ -454,6 +457,8 @@ function vinylApp() {
         // Hum detector (silent stretches only), per file id:
         // {status: 'loading'|'error'} or {status: 'done', detected: 50|60|null, level_dbfs, prominence_db, harmonics}
         humInfo: {},
+        albumGain: false,      // one gain for the whole recording's tracks (about -14 LUFS), off by default
+        replayGain: false,     // ReplayGain 2.0 tags on the exported files (the audio is untouched), off by default
         declickLevels: [
             { id: 'off', label: 'Off' }, { id: 'light', label: 'Light' },
             { id: 'medium', label: 'Medium' }, { id: 'strong', label: 'Strong' }
@@ -478,6 +483,8 @@ function vinylApp() {
             declick: 'off',
             hum_filter: false,
             hum_freq: 60,
+            album_gain: false,
+            replaygain: false,
             bit_depth: 'source',    // FLAC/AIFF depth: 'source' (match the recording) or '24'
             hide_support_ask: false,
             album_description: false,  // Wikipedia lead paragraph in the Comment tag (off by default)
@@ -630,6 +637,38 @@ function vinylApp() {
         },
 
         /**
+         * A progress message that starts with "Warning:" is replaced by the next step within moments,
+         * so each one is also shown as a sticky warning toast: once per distinct message per export
+         * run (live progress, the job's own `warnings` list on completion or failure, and the polling
+         * fallback all deliver it).  Runs are told apart by the server's `run_id`, so a tab that did
+         * not start a run still toasts when a later run repeats the same text.  The warning belongs to
+         * `fileId`'s job, whether or not that recording is open; when it isn't, the toast names it
+         * (`filename` from the job data covers a file this tab does not list).
+         */
+        surfaceProgressWarning(fileId, message, runId, filename) {
+            if (typeof message !== 'string' || !message.startsWith(PROGRESS_WARNING_PREFIX)) return;
+            let record = this._progressWarnings[fileId];
+            if (!record || record.runId !== (runId || null)) {
+                record = this._progressWarnings[fileId] = { runId: runId || null, seen: new Set() };
+            }
+            if (record.seen.has(message)) return;
+            record.seen.add(message);
+            let text = message.slice(PROGRESS_WARNING_PREFIX.length).trim();
+            if (fileId !== this.currentFileId) {
+                const listed = this.uploadedFiles.find(entry => entry.id === fileId);
+                const name = (listed && listed.filename) || filename;
+                if (name) text = `${name}: ${text}`;
+            }
+            this.notify(text, { type: 'warning' });
+        },
+
+        /** Toast every warning a job (a status reply or a complete / error broadcast) carries. */
+        surfaceJobWarnings(job) {
+            if (!job || !Array.isArray(job.warnings)) return;
+            job.warnings.forEach(message => this.surfaceProgressWarning(job.file_id, message, job.run_id, job.filename));
+        },
+
+        /**
          * Handle WebSocket messages
          */
         handleWebSocketMessage(data) {
@@ -654,6 +693,8 @@ function vinylApp() {
                     break;
 
                 case 'progress':
+                    // A warning counts even when another recording is open meanwhile.
+                    this.surfaceProgressWarning(data.file_id, data.message, data.run_id, data.filename);
                     if (data.file_id === this.currentFileId) {
                         this.processingProgress = data.progress;
                         this.processingMessage = data.message;
@@ -668,6 +709,7 @@ function vinylApp() {
                     break;
 
                 case 'complete':
+                    this.surfaceJobWarnings(data);
                     if (data.file_id === this.currentFileId) {
                         this.stopProcessPolling();
                         this.processingProgress = 1.0;
@@ -689,6 +731,7 @@ function vinylApp() {
                     // another recording can be exporting while this one is being detected, and the
                     // detection code shows its own failure.
                     if (data.recoverable === true) break;
+                    this.surfaceJobWarnings(data);   // an export failure still reports what it skipped before failing
                     if (data.file_id === this.currentFileId) {
                         this.stopProcessPolling();
                         this.isProcessing = false;
@@ -805,6 +848,8 @@ function vinylApp() {
             this.declick = this.normDeclick(data.declick);
             this.humFilter = !!data.hum_filter;
             this.humFreq = this.normHumFreq(data.hum_freq);
+            this.albumGain = !!data.album_gain;
+            this.replayGain = !!data.replaygain;
         },
 
         /**
@@ -836,7 +881,8 @@ function vinylApp() {
                 // Settings must show (and a later Save must re-send) what the panel shows, not the old default.
                 this.mirrorPanelToConfig({
                     rumble_filter: this.rumbleFilter, declick: this.declick,
-                    hum_filter: this.humFilter, hum_freq: this.humFreq
+                    hum_filter: this.humFilter, hum_freq: this.humFreq,
+                    album_gain: this.albumGain, replaygain: this.replayGain
                 });
                 // The panel keeps what was chosen, so this export still uses it.
                 this.notify("Couldn't save this as your default. This export still uses it.", { type: 'warning' });
@@ -1217,6 +1263,18 @@ function vinylApp() {
             this.humFilter = true;
             this.humFreq = suggestion.freq;
             this.saveExportDefault({ hum_filter: true, hum_freq: suggestion.freq });
+        },
+
+        /** Toggle album gain (one gain for all tracks, about -14 LUFS) and remember it as the default */
+        toggleAlbumGain() {
+            this.albumGain = !this.albumGain;
+            this.saveExportDefault({ album_gain: this.albumGain });
+        },
+
+        /** Toggle ReplayGain tags (tags only, the audio is untouched) and remember it as the default */
+        toggleReplayGain() {
+            this.replayGain = !this.replayGain;
+            this.saveExportDefault({ replaygain: this.replayGain });
         },
 
         /**
@@ -2009,6 +2067,7 @@ function vinylApp() {
                 if (!response.ok && response.status !== 404) {
                     throw new Error(`HTTP ${response.status}`);
                 }
+                delete this._progressWarnings[fileId];   // the file is gone for good
                 // The "In queue" marker in the folder list clears now
                 if (entry.file.in_place) this.loadImportList();
             } catch (error) {
@@ -5417,6 +5476,7 @@ function vinylApp() {
                 this.isProcessing = true;
                 this.processingProgress = 0.1;
                 this.processingMessage = 'Starting...';
+                delete this._progressWarnings[this.currentFileId];   // a new job may warn about the same thing again
                 this.lastProgressAt = Date.now();
                 if (file) file.status = 'processing';
 
@@ -5434,6 +5494,8 @@ function vinylApp() {
                         declick: this.declick,
                         hum_filter: this.humFilter,
                         hum_freq: this.humFreq,
+                        album_gain: this.albumGain,
+                        replaygain: this.replayGain,
                         prefix_part_titles: this.prefixPartTitles !== false,
                         split_works: this.splitWorks
                         // album_description is left out: the server uses the saved setting, so a box
@@ -5479,10 +5541,12 @@ function vinylApp() {
                     if (job.status === 'processing') {
                         this.processingProgress = Math.max(this.processingProgress, job.progress || 0.1);
                         this.processingMessage = job.message || 'Processing...';
+                        this.surfaceJobWarnings(job);
                         return;
                     }
 
                     if (job.status === 'complete') {
+                        this.surfaceJobWarnings(job);
                         this.stopProcessPolling();
                         this.processingProgress = 1.0;
                         this.processingMessage = 'Complete!';
@@ -5504,6 +5568,7 @@ function vinylApp() {
                     }
 
                     if (job.status === 'error') {
+                        this.surfaceJobWarnings(job);
                         this.stopProcessPolling();
                         this.isProcessing = false;
                         this.processingMessage = `Error: ${job.error || 'Unknown error'}`;

@@ -135,6 +135,14 @@ class Config:
         dismissed = json_settings.get("DISMISSED_UPDATE")
         self.dismissed_update = dismissed if isinstance(dismissed, str) and len(dismissed) <= 32 else None
 
+        # Loudness: one gain for the album (off), ReplayGain 2.0 tags (off: they change playback volume)
+        self.album_gain = self._as_bool(
+            json_settings.get("ALBUM_GAIN", os.getenv("ALBUM_GAIN")), False
+        )
+        self.replaygain = self._as_bool(
+            json_settings.get("REPLAYGAIN", os.getenv("REPLAYGAIN")), False
+        )
+
     @staticmethod
     def _as_bool(value, default: bool) -> bool:
         if value is None or value == "":
@@ -271,6 +279,12 @@ class Config:
 
     def save_hum_freq(self, freq: int) -> bool:
         return self._write_settings({'HUM_FREQ': int(freq)})
+
+    def save_album_gain(self, enabled: bool) -> bool:
+        return self._write_settings({'ALBUM_GAIN': bool(enabled)})
+
+    def save_replaygain(self, enabled: bool) -> bool:
+        return self._write_settings({'REPLAYGAIN': bool(enabled)})
 
     def save_bit_depth(self, bit_depth: str) -> bool:
         return self._write_settings({'BIT_DEPTH': bit_depth})
